@@ -1,0 +1,658 @@
+/* =============================================================================
+   BEISPIEL-STYLESHEET  (example.css  ->  wird als custom.css hochgeladen)
+   =============================================================================
+
+   WAS IST DAS?
+   Deine eigenen Stile. Die Datei wird oeffentlich unter /custom/style.css
+   ausgeliefert und im Kopfbereich als LETZTES Stylesheet eingebunden - nach
+   style.css und theme.css. Bei gleicher Spezifitaet gewinnt also immer das,
+   was hier steht. Du musst nichts mit !important erzwingen.
+
+   WAS DARFST DU AENDERN?
+   Praktisch alles. Der schnellste Weg zu einem eigenen Look fuehrt ueber den
+   Variablenblock direkt unter diesem Kommentar.
+
+   WAS SOLLTEST DU NICHT TUN?
+   * Klassen- oder ID-Namen aus dem Player-Block NICHT umbenennen - du kannst
+     sie hier nur ansprechen, nicht ersetzen. Umbenennen findet ohnehin im HTML
+     statt, und dort sind sie vom Server gesetzt.
+   * .hidden nicht ausser Kraft setzen. Ueber diese Klasse blendet app.js die
+     Overlays ein und aus (siehe Abschnitt "SICHERHEITSNETZ" am Ende).
+   * #player braucht "position: relative", sonst rutschen Offline- und
+     Ton-Overlay aus dem Player heraus.
+   * Platzhalter in doppelten geschweiften Klammern funktionieren hier NICHT.
+     Sie werden nur in custom.html ersetzt; in CSS bleiben sie als Text stehen
+     und machen die Regel kaputt.
+
+   AUFBAU DER DATEI
+     1. Stellschrauben (Variablen)   <- hier zuerst drehen
+     2. Grundlagen
+     3. Kopfbereich
+     4. Hero und Player-Rahmen
+     5. Vom Player mitgelieferte Klassen
+     6. Inhaltsbereiche und Karten
+     7. Programm/Termine
+     8. Fussbereich
+     9. Bewegung (Einblenden beim Scrollen)
+    10. Dunkles Design
+    11. Kleine Bildschirme
+    12. Sicherheitsnetz
+   ========================================================================== */
+
+
+/* =============================================================================
+   1. STELLSCHRAUBEN  -  HIER DREHEN
+   -----------------------------------------------------------------------------
+   Diese Werte steuern das gesamte Erscheinungsbild. Farbe, Abstand, Rundung und
+   Schrift an EINER Stelle - unten im Dokument wird nur noch darauf verwiesen.
+   Wer nur die Optik aendern will, kommt mit diesem Block aus.
+
+   Alle Namen beginnen mit --cx-, damit sie sich garantiert nicht mit den
+   Variablen der Basis-Stylesheets (--primary, --accent, --spacing-*, ...)
+   ueberschneiden. Behalte dieses Praefix bei, wenn du weitere ergaenzt.
+   ========================================================================== */
+:root {
+  /* --- Farben: Marke ------------------------------------------------------ */
+  --cx-accent:          #4f46e5;   /* Hauptfarbe: Knoepfe, Links, Akzente     */
+  --cx-accent-strong:   #4338ca;   /* dieselbe Farbe, eine Stufe dunkler      */
+  --cx-accent-soft:     #eef2ff;   /* zarte Flaeche in der Hauptfarbe         */
+  --cx-highlight:       #f59e0b;   /* zweite Akzentfarbe, sparsam einsetzen   */
+
+  /* --- Farben: Flaechen und Text ------------------------------------------ */
+  --cx-bg:              #f7f7fb;   /* Seitenhintergrund                       */
+  --cx-surface:         #ffffff;   /* Karten, Kopf- und Fussbereich           */
+  --cx-surface-muted:   #f1f2f7;   /* abgesetzte Abschnitte                   */
+  --cx-text:            #1a1b25;   /* Fliesstext                              */
+  --cx-text-muted:      #5b5f72;   /* Nebentext, Bildunterschriften           */
+  --cx-border:          #e3e4ee;   /* Linien und Rahmen                       */
+
+  /* --- Farben: Overlays ueber dem Video ------------------------------------
+     ACHTUNG, HAEUFIGE FALLE: Die Schrift in diesen Overlays ist immer weiss -
+     sie kommt aus style.css und laesst sich nicht ueber die Variablen oben
+     steuern. Deshalb muessen diese beiden Werte in JEDEM Design dunkel bleiben.
+     Wer sie an --cx-text oder --cx-surface koppelt, bekommt im dunklen Design
+     ein helles Overlay mit weisser Schrift - also unlesbar. */
+  --cx-overlay-from:    #161a2e;   /* obere linke Ecke des Offline-Overlays   */
+  --cx-overlay-to:      #2b2467;   /* untere rechte Ecke                      */
+
+  /* --- Abstaende ---------------------------------------------------------- */
+  --cx-space-xs:        0.5rem;
+  --cx-space-sm:        0.85rem;
+  --cx-space-md:        1.4rem;
+  --cx-space-lg:        2.2rem;
+  --cx-space-xl:        4rem;      /* Luft zwischen den grossen Abschnitten   */
+
+  /* --- Rundungen ---------------------------------------------------------- */
+  --cx-radius-sm:       8px;
+  --cx-radius-md:       14px;
+  --cx-radius-lg:       22px;
+  --cx-radius-pill:     999px;
+
+  /* --- Schatten ----------------------------------------------------------- */
+  --cx-shadow-sm:       0 1px 2px rgba(20, 20, 45, 0.06);
+  --cx-shadow-md:       0 10px 30px rgba(20, 20, 45, 0.10);
+  --cx-shadow-lg:       0 24px 60px rgba(20, 20, 45, 0.16);
+
+  /* --- Schrift ------------------------------------------------------------ */
+  /* Poppins und Crimson Text laedt der Server bereits im Kopfbereich mit.     */
+  --cx-font:            "Poppins", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --cx-font-display:    "Poppins", system-ui, sans-serif;
+  --cx-text-scale:      1;         /* 1.05 = alles 5 % groesser               */
+
+  /* --- Layout ------------------------------------------------------------- */
+  --cx-shell-width:     1120px;    /* maximale Inhaltsbreite                  */
+  --cx-transition:      220ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+
+/* =============================================================================
+   2. GRUNDLAGEN
+   -----------------------------------------------------------------------------
+   Setzt die Basis-Stylesheets fuer die eigene Seite zurueck. Die Selektoren
+   sind bewusst mit .cx-page (der Klasse am <body> der Beispielseite) verankert,
+   damit hier nichts durchschlaegt, was in den Basis-Stilen gebraucht wird.
+   ========================================================================== */
+body.cx-page {
+  margin: 0;
+  background: var(--cx-bg);
+  color: var(--cx-text);
+  font-family: var(--cx-font);
+  font-size: calc(1rem * var(--cx-text-scale));
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+.cx-page a { color: var(--cx-accent); }
+.cx-page a:hover { color: var(--cx-accent-strong); }
+
+.cx-page h1,
+.cx-page h2,
+.cx-page h3 {
+  font-family: var(--cx-font-display);
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  margin: 0 0 var(--cx-space-sm);
+}
+
+.cx-page img { max-width: 100%; }
+
+/* Zentrierte Inhaltsspalte. Um alles breiter zu machen, reicht --cx-shell-width. */
+.cx-shell {
+  width: 100%;
+  max-width: var(--cx-shell-width);
+  margin: 0 auto;
+  padding: 0 var(--cx-space-md);
+  box-sizing: border-box;
+}
+
+/* Sprungmarke: unsichtbar, bis sie den Tastaturfokus bekommt. */
+.cx-skip {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: var(--cx-space-xs) var(--cx-space-md);
+  background: var(--cx-accent);
+  color: #fff;
+  border-radius: 0 0 var(--cx-radius-sm) 0;
+}
+.cx-skip:focus { left: 0; }
+
+
+/* =============================================================================
+   3. KOPFBEREICH
+   ========================================================================== */
+.cx-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--cx-surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--cx-border);
+}
+
+.cx-header-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cx-space-md);
+  min-height: 72px;
+}
+
+.cx-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cx-space-sm);
+  text-decoration: none;
+  color: inherit;
+}
+
+.cx-brand-logo {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  border-radius: var(--cx-radius-sm);
+}
+
+.cx-brand-text { display: flex; flex-direction: column; }
+
+.cx-brand-title {
+  font-family: var(--cx-font-display);
+  font-size: 1.06rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.cx-brand-subtitle {
+  font-size: 0.8rem;
+  color: var(--cx-text-muted);
+}
+
+.cx-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--cx-space-xs);
+}
+
+.cx-nav-link {
+  padding: 0.45rem 0.8rem;
+  border-radius: var(--cx-radius-pill);
+  font-size: 0.9rem;
+  font-weight: 500;
+  text-decoration: none;
+  color: var(--cx-text-muted);
+  transition: background var(--cx-transition), color var(--cx-transition);
+}
+.cx-nav-link:hover {
+  background: var(--cx-accent-soft);
+  color: var(--cx-accent-strong);
+}
+
+.cx-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--cx-border);
+  border-radius: var(--cx-radius-pill);
+  background: var(--cx-surface);
+  color: var(--cx-text-muted);
+  font-size: 1rem;
+  cursor: pointer;
+  transition: transform var(--cx-transition), border-color var(--cx-transition);
+}
+.cx-theme-toggle:hover {
+  transform: rotate(-15deg);
+  border-color: var(--cx-accent);
+}
+
+
+/* =============================================================================
+   4. HERO UND PLAYER-RAHMEN
+   -----------------------------------------------------------------------------
+   .cx-player-frame ist NUR die Verpackung, die du selbst im HTML gesetzt hast.
+   Der Inhalt (#player) kommt vom Server - siehe naechster Abschnitt.
+   ========================================================================== */
+.cx-hero {
+  position: relative;
+  padding: var(--cx-space-xl) 0 var(--cx-space-lg);
+  overflow: hidden;
+}
+
+/* Dekorativer Farbschimmer im Hintergrund. Nicht noetig - ruhig loeschen. */
+.cx-hero::before {
+  content: "";
+  position: absolute;
+  inset: -40% 20% auto -10%;
+  height: 480px;
+  background:
+    radial-gradient(closest-side, color-mix(in srgb, var(--cx-accent) 26%, transparent), transparent),
+    radial-gradient(closest-side, color-mix(in srgb, var(--cx-highlight) 18%, transparent), transparent);
+  background-position: 10% 0, 80% 20%;
+  background-repeat: no-repeat;
+  filter: blur(18px);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+.cx-hero-head {
+  position: relative;
+  max-width: 62ch;
+  margin-bottom: var(--cx-space-lg);
+}
+
+.cx-eyebrow {
+  margin: 0 0 var(--cx-space-xs);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--cx-accent);
+}
+
+.cx-hero-title {
+  font-size: clamp(2rem, 5vw, 3.2rem);
+  margin-bottom: var(--cx-space-sm);
+}
+
+.cx-hero-text {
+  margin: 0;
+  color: var(--cx-text-muted);
+  font-size: 1.05rem;
+}
+
+.cx-player-frame {
+  position: relative;
+  border-radius: var(--cx-radius-lg);
+  box-shadow: var(--cx-shadow-lg);
+  overflow: hidden;          /* schneidet die Ecken des Videos mit ab */
+  background: #000;
+}
+
+.cx-statusbar { margin-top: var(--cx-space-md); }
+
+
+/* =============================================================================
+   5. VOM PLAYER MITGELIEFERTE KLASSEN
+   -----------------------------------------------------------------------------
+   ACHTUNG - LESEN, BEVOR HIER ETWAS GEAENDERT WIRD:
+
+   Die folgenden Klassen und IDs stehen NICHT in deinem HTML. Sie kommen aus den
+   Bloecken, die der Server einsetzt, und app.js arbeitet damit. Du darfst sie
+   beliebig UMSTYLEN - aber nicht umbenennen, nicht entfernen und ihre Rolle
+   nicht verdrehen:
+
+     #player            Bezugsrahmen der Overlays  -> position: relative behalten
+     #video / .video-player   das Videoelement
+     .video-container   haelt das 16:9-Verhaeltnis
+     #offline           Overlay "Stream offline"   -> wird ueber .hidden gesteuert
+     #unmute            Overlay "Ton aktivieren"   -> wird ueber .hidden gesteuert
+     #audio-controls    Ton-Bedienleiste           -> wird ueber .hidden gesteuert
+     .audio-eq span     die Balken der Tonanzeige
+     #status            Status-Badge; app.js tauscht die Klasse zwischen
+                        .status-online und .status-offline
+     #clients           Zuschauerzahl (nur Text)
+     #node-name         Name des ausliefernden Servers
+     #debug-panel       Diagnoseausgabe, nur im Debug-Modus sichtbar
+     .player-locked     erscheint, wenn der Stream in einem zweiten Tab laeuft;
+                        app.js ERSETZT dann #player komplett durch diesen Block
+
+   Weil style.css diese Klassen schon gestaltet, reicht meist eine kleine
+   Korrektur. Die Regeln hier gewinnen, weil custom.css spaeter geladen wird.
+   ========================================================================== */
+
+/* Der Rahmen bringt schon Rundung und Schatten mit - #player braucht beides nicht. */
+.cx-player-frame #player {
+  position: relative;            /* PFLICHT: Bezugspunkt der Overlays */
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Status-Badge in der Optik der eigenen Farbwelt. */
+.cx-statusbar .status-badge {
+  border-radius: var(--cx-radius-pill);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.cx-statusbar .status-online {
+  background: color-mix(in srgb, #16a34a 15%, transparent);
+  color: #15803d;
+}
+.cx-statusbar .status-offline {
+  background: color-mix(in srgb, var(--cx-text-muted) 14%, transparent);
+  color: var(--cx-text-muted);
+}
+
+/* Zuschauerzahl und Servername ruhig halten. */
+.cx-statusbar .viewer-count {
+  background: var(--cx-accent-soft);
+  color: var(--cx-accent-strong);
+  border-radius: var(--cx-radius-pill);
+}
+.cx-statusbar .node-name-tag { color: var(--cx-text-muted); }
+
+/* Der Ton-Aktivieren-Knopf ist der wichtigste Klick der ganzen Seite. */
+.cx-player-frame .unmute-btn {
+  background: var(--cx-accent);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: var(--cx-shadow-md);
+}
+.cx-player-frame .unmute-btn:hover { background: var(--cx-accent-strong); }
+
+/* Offline-Overlay an die eigene Farbwelt angleichen.
+   Die beiden Werte stehen bewusst in eigenen Variablen und werden im dunklen
+   Design NICHT ueberschrieben - Begruendung siehe Abschnitt 1. */
+.cx-player-frame .offline-overlay {
+  background: linear-gradient(140deg, var(--cx-overlay-from), var(--cx-overlay-to));
+}
+
+/* Zusatzzustand: die Klasse setzt example.js am <body>, sobald der Stream
+   live ist. Damit kannst du die ganze Seite reagieren lassen. */
+.cx-page.cx-is-live .cx-eyebrow::after {
+  content: " · jetzt live";
+  color: var(--cx-highlight);
+}
+
+
+/* =============================================================================
+   6. INHALTSBEREICHE UND KARTEN
+   ========================================================================== */
+.cx-section { padding: var(--cx-space-xl) 0; }
+
+.cx-section-muted {
+  background: var(--cx-surface-muted);
+  border-block: 1px solid var(--cx-border);
+}
+
+.cx-section-title {
+  font-size: clamp(1.4rem, 3vw, 2rem);
+  margin-bottom: var(--cx-space-lg);
+}
+
+.cx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--cx-space-md);
+}
+
+.cx-card {
+  padding: var(--cx-space-md);
+  background: var(--cx-surface);
+  border: 1px solid var(--cx-border);
+  border-radius: var(--cx-radius-md);
+  box-shadow: var(--cx-shadow-sm);
+  transition: transform var(--cx-transition), box-shadow var(--cx-transition);
+}
+.cx-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--cx-shadow-md);
+}
+
+.cx-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: var(--cx-space-sm);
+  border-radius: var(--cx-radius-sm);
+  background: var(--cx-accent-soft);
+  color: var(--cx-accent-strong);
+  font-size: 1.1rem;
+}
+
+.cx-card-title { font-size: 1.06rem; }
+
+.cx-card-text {
+  margin: 0;
+  color: var(--cx-text-muted);
+  font-size: 0.95rem;
+}
+
+
+/* =============================================================================
+   7. PROGRAMM / TERMINE
+   -----------------------------------------------------------------------------
+   Die Eintraege erzeugt app.js erst zur Laufzeit. Es gibt sie also nicht in
+   deinem HTML - hier stehen nur die Ankerpunkte zum Gestalten.
+   ========================================================================== */
+.cx-schedule #schedule-card {
+  padding: var(--cx-space-md);
+  background: var(--cx-surface);
+  border: 1px solid var(--cx-border);
+  border-radius: var(--cx-radius-md);
+  box-shadow: var(--cx-shadow-sm);
+}
+
+.cx-schedule .schedule-item {
+  border-left: 4px solid var(--cx-accent);
+  border-radius: var(--cx-radius-sm);
+  background: var(--cx-surface-muted);
+}
+.cx-schedule .schedule-item:hover { background: var(--cx-accent-soft); }
+
+/* .is-today und .is-live setzt app.js selbst. */
+.cx-schedule .schedule-item.is-today { border-left-color: var(--cx-highlight); }
+.cx-schedule .schedule-item.is-live {
+  border-left-color: #16a34a;
+  background: color-mix(in srgb, #16a34a 12%, transparent);
+}
+
+.cx-schedule .schedule-title { color: var(--cx-text); }
+.cx-schedule .schedule-time,
+.cx-schedule .schedule-date,
+.cx-schedule .schedule-empty { color: var(--cx-text-muted); }
+
+
+/* =============================================================================
+   8. FUSSBEREICH
+   ========================================================================== */
+.cx-footer {
+  padding: var(--cx-space-lg) 0;
+  background: var(--cx-surface);
+  border-top: 1px solid var(--cx-border);
+}
+
+.cx-footer-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cx-space-xs);
+  font-size: 0.9rem;
+  color: var(--cx-text-muted);
+  text-align: center;
+}
+
+.cx-footer-link {
+  font-weight: 600;
+  text-decoration: none;
+}
+.cx-footer-link:hover { text-decoration: underline; }
+
+.cx-footer-sep { opacity: 0.5; }
+.cx-footer-year::before { content: "· "; }
+
+
+/* =============================================================================
+   9. BEWEGUNG  -  EINBLENDEN BEIM SCROLLEN
+   -----------------------------------------------------------------------------
+   Der Startzustand steht hier, die Klasse .cx-visible setzt example.js.
+   WICHTIG: Faellt das JavaScript aus, muss der Inhalt trotzdem sichtbar sein.
+   Deshalb setzt example.js als allererstes die Markierung .cx-reveal-ready am
+   <html>. Ohne diese Markierung greift die Startunsichtbarkeit gar nicht.
+   ========================================================================== */
+.cx-reveal-ready .cx-reveal {
+  opacity: 0;
+  transform: translateY(18px);
+  transition: opacity 600ms ease, transform 600ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.cx-reveal-ready .cx-reveal.cx-visible {
+  opacity: 1;
+  transform: none;
+}
+
+/* Beim Drucken und in Seitenaufnahmen wird nicht gescrollt - dort muss alles
+   sichtbar sein, sonst bleiben halbe Abschnitte weiss. */
+@media print {
+  .cx-reveal-ready .cx-reveal {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+
+/* Wer im Betriebssystem weniger Bewegung eingestellt hat, bekommt keine. */
+@media (prefers-reduced-motion: reduce) {
+  .cx-reveal-ready .cx-reveal,
+  .cx-reveal-ready .cx-reveal.cx-visible {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  .cx-card:hover { transform: none; }
+  .cx-theme-toggle:hover { transform: none; }
+}
+
+
+/* =============================================================================
+   10. DUNKLES DESIGN
+   -----------------------------------------------------------------------------
+   Zwei Wege, ein Ergebnis - es werden nur die Variablen aus Abschnitt 1
+   ueberschrieben, kein einziger Baustein doppelt definiert:
+
+     a) Systemeinstellung des Besuchers (prefers-color-scheme: dark)
+     b) manuelle Wahl ueber den Knopf im Kopfbereich; example.js schreibt dazu
+        die Markierung data-cx-theme="dark" bzw. "light" an den <body>
+
+   Die manuelle Wahl schlaegt die Systemeinstellung: bei "light" bleibt die
+   Seite hell, auch wenn das System dunkel steht.
+   ========================================================================== */
+@media (prefers-color-scheme: dark) {
+  body.cx-page:not([data-cx-theme="light"]) {
+    --cx-accent:        #818cf8;
+    --cx-accent-strong: #a5b4fc;
+    --cx-accent-soft:   #232544;
+    --cx-highlight:     #fbbf24;
+
+    --cx-bg:            #0f1017;
+    --cx-surface:       #171923;
+    --cx-surface-muted: #1e2130;
+    --cx-text:          #eceef7;
+    --cx-text-muted:    #a3a8bd;
+    --cx-border:        #2a2e40;
+
+    --cx-shadow-sm:     0 1px 2px rgba(0, 0, 0, 0.4);
+    --cx-shadow-md:     0 10px 30px rgba(0, 0, 0, 0.5);
+    --cx-shadow-lg:     0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+}
+
+body.cx-page[data-cx-theme="dark"] {
+  --cx-accent:        #818cf8;
+  --cx-accent-strong: #a5b4fc;
+  --cx-accent-soft:   #232544;
+  --cx-highlight:     #fbbf24;
+
+  --cx-bg:            #0f1017;
+  --cx-surface:       #171923;
+  --cx-surface-muted: #1e2130;
+  --cx-text:          #eceef7;
+  --cx-text-muted:    #a3a8bd;
+  --cx-border:        #2a2e40;
+
+  --cx-shadow-sm:     0 1px 2px rgba(0, 0, 0, 0.4);
+  --cx-shadow-md:     0 10px 30px rgba(0, 0, 0, 0.5);
+  --cx-shadow-lg:     0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+
+/* =============================================================================
+   11. KLEINE BILDSCHIRME
+   -----------------------------------------------------------------------------
+   Das Grundlayout ist bereits fluid (Grid mit auto-fit, clamp bei den
+   Schriftgroessen). Hier stehen nur die Feinheiten.
+   ========================================================================== */
+@media (max-width: 760px) {
+  :root {
+    --cx-space-xl: 2.6rem;
+    --cx-space-lg: 1.6rem;
+  }
+
+  .cx-header-inner {
+    flex-wrap: wrap;
+    gap: var(--cx-space-xs);
+    padding-block: var(--cx-space-xs);
+  }
+
+  /* Auf schmalen Geraeten sind die Sprungmarken zu den Abschnitten
+     verzichtbar - dort wird ohnehin gescrollt. Im Kopfbereich bleibt damit
+     nur der Umschalter fuer Hell/Dunkel stehen. */
+  .cx-nav-link { display: none; }
+
+  .cx-player-frame { border-radius: var(--cx-radius-md); }
+
+  /* Status, Zaehler und Umschalter untereinander statt nebeneinander. */
+  .cx-statusbar .player-controls {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--cx-space-xs);
+  }
+}
+
+
+/* =============================================================================
+   12. SICHERHEITSNETZ
+   -----------------------------------------------------------------------------
+   .hidden ist der Schalter, mit dem app.js Offline-Overlay, Ton-Overlay und
+   Ton-Bedienleiste ein- und ausblendet. Die Regel steht bereits in style.css.
+   Sie hier zu wiederholen kostet nichts und rettet die Seite fuer den Fall,
+   dass jemand den Kopfbereich umbaut und die Basis-Stile weglaesst - sonst
+   waeren dauerhaft alle Overlays gleichzeitig sichtbar.
+
+   NICHT LOESCHEN, es sei denn, du weisst genau, was du tust.
+   ========================================================================== */
+.hidden { display: none !important; }
+[hidden] { display: none !important; }

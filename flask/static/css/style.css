@@ -1356,6 +1356,139 @@ body[data-admin="1"] .stats-title {
 }
 
 /* ============================================================================
+   EIGENES DESIGN (Admin)
+   ============================================================================ */
+
+/* Links, die wie ein Button aussehen (Vorschau, Downloads). */
+a.scw-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
+.custom-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  flex-wrap: wrap;
+}
+
+.custom-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.custom-switch input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.custom-hint {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border-color);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--bg-light);
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+
+.custom-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85em;
+}
+
+.custom-editors {
+  display: grid;
+  gap: var(--spacing-md);
+}
+
+.custom-editor {
+  display: grid;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-light);
+}
+
+.custom-editor-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+  flex-wrap: wrap;
+}
+
+.custom-editor-head .schedule-form-title {
+  margin: 0;
+}
+
+.custom-file-meta {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.custom-file-missing {
+  font-style: italic;
+  opacity: 0.8;
+}
+
+.schedule-field input[type="file"] {
+  min-height: 40px;
+  padding: 0.4rem 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-card, #fff);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.schedule-field textarea,
+.custom-textarea {
+  width: 100%;
+  min-height: 9rem;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-card, #fff);
+  color: var(--text-primary);
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+  tab-size: 2;
+}
+
+.custom-textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.custom-examples {
+  display: grid;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md) var(--spacing-lg);
+  border-top: 1px solid var(--border-color);
+}
+
+.custom-examples .schedule-admin-list {
+  margin-bottom: 0;
+}
+
+/* ============================================================================
    FOOTER
    ============================================================================ */
 
@@ -1452,6 +1585,20 @@ body[data-admin="1"] .stats-title {
 
   .scw-choice-columns {
     grid-template-columns: 1fr;
+  }
+
+  .custom-toggle-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .custom-editor-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .custom-examples {
+    padding: var(--spacing-md);
   }
 
   .scw-button,

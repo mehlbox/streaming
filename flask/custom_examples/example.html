@@ -1,0 +1,383 @@
+<!doctype html>
+<!--
+================================================================================
+  BEISPIEL-STARTSEITE  (example.html  ->  wird als custom.html hochgeladen)
+================================================================================
+
+  WAS IST DAS?
+  Diese Datei ist eine vollstaendige, frei gestaltbare Startseite. Der Server
+  rendert sie NICHT mit Jinja. Er ersetzt lediglich ein paar feste Textmarken
+  (die "Platzhalter" in doppelten geschweiften Klammern) durch fertige
+  HTML-Bloecke. Danach wird die Datei 1:1 ausgeliefert.
+
+  WAS DARFST DU AENDERN?
+  Alles ausserhalb der Platzhalter: Struktur, Klassen, Texte, Reihenfolge,
+  zusaetzliche Abschnitte, Bilder, eigene Sektionen. Layout ist deine Buehne.
+
+  WAS DARFST DU NICHT?
+  1. Die Platzhalter NICHT selbst ausschreiben. Wer den Player-Block von Hand
+     nachbaut, verliert Failover, Autostart, Zuschauerzaehlung und Tonlogik.
+  2. Die drei Pflicht-Platzhalter nie weglassen:
+        STREAM_BODY_ATTRS   -  am <body>
+        STREAM_PLAYER       -  irgendwo im Inhalt
+        STREAM_SCRIPTS      -  am Ende vor </body>
+     Fehlt einer, warnt der Admin-Bereich beim Speichern und der Player
+     funktioniert nicht (mehr) vollstaendig.
+  3. Diese drei Pflicht-Platzhalter je genau EINMAL setzen. Der Server ersetzt
+     jede Fundstelle - nicht nur die erste. Ein zweites STREAM_PLAYER erzeugt
+     also den kompletten Wiedergabe-Block ein zweites Mal (doppelte
+     Element-IDs, app.js verkabelt nur den ersten), ein zweites STREAM_SCRIPTS
+     laedt hls.js, app.js und custom.js doppelt. Auch davor warnt der
+     Admin-Bereich beim Speichern.
+  4. Die IDs aus dem Player-Block nicht umbenennen, nicht doppelt vergeben und
+     nicht per JavaScript austauschen.
+
+  DREI FALLEN, DIE JEDER EINMAL BAUT
+  * Platzhalter werden AUCH IN HTML-KOMMENTAREN ersetzt. Wer den Namen eines
+    Platzhalters zur Erklaerung in Klammern in einen Kommentar schreibt, bekommt
+    dort einen kompletten HTML-Block eingesetzt. Deshalb stehen die Namen in
+    allen Kommentaren dieser Datei OHNE Klammern.
+  * Platzhalter funktionieren NUR in custom.html. In custom.css und custom.js
+    werden sie nicht ersetzt und bleiben als Text stehen.
+  * Setze am <body> kein Attribut, das die Seite als Admin-Ansicht markiert -
+    gemeint ist das Attribut, dessen Name mit "data-" beginnt und mit "admin"
+    endet. app.js haelt die Seite damit fuer den Admin-Bereich und startet den
+    Player gar nicht.
+    WARUM STEHT DER NAME HIER NICHT AM STUECK? Weil der Server beim Speichern
+    einfach prueft, ob diese Zeichenkette IRGENDWO in der Datei vorkommt -
+    Kommentare eingeschlossen. Schon die Erwaehnung hier wuerde also die
+    Warnung im Admin-Bereich ausloesen, obwohl gar nichts gesetzt ist.
+    (Siehe README, Abschnitt "Was passiert, wenn ich etwas vergesse?".)
+
+  REIHENFOLGE-REGEL
+  STREAM_STATUS gehoert AUSSERHALB von STREAM_PLAYER. Bei mehreren offenen Tabs
+  ersetzt app.js den kompletten Player-Teilbaum durch einen Hinweis - alles, was
+  darin liegt, verschwindet mit. Status-Badge und Zuschauerzahl sollen bleiben.
+================================================================================
+-->
+<!--
+  HIER SETZT DER SERVER EIN (Platzhalter HTML_ATTRS):
+  genau die Attribute, die auch die Standardseite ans html-Tag schreibt -
+  data-theme mit dem Namen des Programms und, sofern eine andere als die
+  Standard-Palette eingestellt ist, data-palette mit deren Namen.
+
+  OPTIONAL, aber empfohlen. theme.css waehlt die Farbpalette ueber
+  :root[data-palette="..."] aus. Fehlt das Attribut, greift ueberall die
+  Standard-Palette - auch in den fertigen Bloecken vom Server (Player, Status,
+  Programm). Die eingestellte Farbpalette ginge also still verloren.
+
+  Ist nichts zu setzen, ersetzt der Server den Platzhalter durch nichts; dann
+  bleibt am Tag nur das lang-Attribut stehen.
+-->
+<html lang="de" {{HTML_ATTRS}}>
+<head>
+  <!--
+    PFLICHT-ANGABE, DIE DER SERVER NICHT LIEFERT:
+    Der eingesetzte Kopfbereich enthaelt Meta-Tags, Open-Graph-Daten, Favicon,
+    Schriften und Stylesheets - aber KEINEN Seitentitel. Den setzt du selbst.
+    PAGE_TITLE ist bereits HTML-escaped und fuer Textinhalt gedacht.
+  -->
+  <title>{{PAGE_TITLE}}</title>
+
+  <!--
+    HIER SETZT DER SERVER EIN (Platzhalter STREAM_HEAD):
+      - <meta charset>, viewport, color-scheme
+      - Open-Graph- und Twitter-Karten (Titel, Beschreibung, Vorschaubild)
+      - Preconnect + Google-Fonts (Poppins, Crimson Text)
+      - die Basis-Stylesheets style.css und theme.css
+      - das Favicon
+      - den <link> auf deine eigene /custom/style.css  (immer als LETZTES,
+        damit deine Regeln die Basis-Stile ueberschreiben koennen)
+
+    SCHREIB DAS NICHT SELBST. Die URLs enthalten Cache- und Deployment-Details,
+    die sich aendern koennen.
+
+    NUR DAS NOETIGSTE?
+    Wer den Kopfbereich komplett selbst bauen will, nimmt statt dessen den
+    Platzhalter BASE_CSS - der liefert ausschliesslich die beiden
+    Basis-Stylesheets. Dann musst du Meta-Tags, Favicon UND den Link auf
+    /custom/style.css selbst schreiben. Beides zusammen zu benutzen laedt
+    style.css doppelt - also entweder das eine oder das andere.
+  -->
+  {{STREAM_HEAD}}
+
+  <!--
+    Ab hier ist Platz fuer deine eigenen Kopf-Eintraege: zusaetzliche
+    Schriften, ein weiteres Stylesheet, Analytics ... Deine Gestaltung gehoert
+    aber in custom.css, nicht in ein <style>-Element hier.
+  -->
+</head>
+
+<!--
+  HIER SETZT DER SERVER EIN (Platzhalter STREAM_BODY_ATTRS):
+  eine Liste von data-Attributen, aus denen app.js seine gesamte Konfiguration
+  liest: Stream-URLs, Status-Endpunkte, Node-Name, Debug-Schalter,
+  Programm-Quelle und mehr.
+
+  PFLICHT. Ohne diese Attribute startet der Player nicht.
+  Der Platzhalter muss innerhalb des <body>-Tags stehen. Eigene Attribute
+  (Klassen, eigene data-*) darfst du davor oder danach ergaenzen - sie stoeren
+  nicht, solange die Namen sich nicht mit den gesetzten ueberschneiden.
+-->
+<body {{STREAM_BODY_ATTRS}} class="cx-page" data-cx-theme="auto">
+
+  <!-- Barrierefreiheit: Sprungmarke fuer Tastatur- und Screenreader-Nutzung. -->
+  <a class="cx-skip" href="#cx-main">Zum Hauptinhalt springen</a>
+
+  <!-- ========================================================================
+       KOPFBEREICH
+       Freies Layout. Logo, Titel und Untertitel kommen aus den Einstellungen
+       der Anwendung (Umgebungsvariablen), damit du beim Umbenennen der Seite
+       nicht die HTML-Datei anfassen musst.
+       ==================================================================== -->
+  <header class="cx-header">
+    <div class="cx-shell cx-header-inner">
+
+      <a class="cx-brand" href="/">
+        <!--
+          LOGO_URL / LOGO_ALT sind fuer Attributwerte gedacht (Anfuehrungszeichen
+          sind escaped). Wenn du ein eigenes Logo willst, ersetze einfach beide
+          Platzhalter durch deine eigene Bild-URL und einen Alternativtext.
+
+          ACHTUNG, WENN KEIN LOGO KONFIGURIERT IST: ist die zugehoerige
+          Umgebungsvariable nicht gesetzt, ersetzt der Server LOGO_URL durch
+          nichts. Uebrig bleibt src="" - und das laedt in den Browsern die
+          Seite selbst noch einmal und zeigt ein kaputtes Bildsymbol. Trage
+          also entweder eine eigene Bild-URL ein oder loesche das img-Element
+          hier komplett, solange kein Logo konfiguriert ist.
+        -->
+        <img class="cx-brand-logo" src="{{LOGO_URL}}" alt="{{LOGO_ALT}}" />
+        <span class="cx-brand-text">
+          <!-- SITE_TITLE und SITE_SUBTITLE sind Textinhalt, keine Attribute. -->
+          <strong class="cx-brand-title">{{SITE_TITLE}}</strong>
+          <span class="cx-brand-subtitle">{{SITE_SUBTITLE}}</span>
+        </span>
+      </a>
+
+      <nav class="cx-nav" aria-label="Seitenbereiche">
+        <a class="cx-nav-link" href="#cx-main">Stream</a>
+        <a class="cx-nav-link" href="#cx-info">Infos</a>
+        <a class="cx-nav-link" href="#cx-schedule-section">Programm</a>
+        <!--
+          Der Umschalter fuer Hell/Dunkel wird von example.js bedient.
+          Loeschst du den Button, passiert nichts Schlimmes - das Skript
+          prueft, ob es ihn gibt.
+        -->
+        <button type="button" class="cx-theme-toggle" data-cx-theme-toggle
+                aria-label="Zwischen hellem und dunklem Design wechseln">
+          <span aria-hidden="true" data-cx-theme-icon>◐</span>
+        </button>
+      </nav>
+
+    </div>
+  </header>
+
+  <main id="cx-main" class="cx-main">
+
+    <!-- ======================================================================
+         HERO MIT PLAYER
+         Der auffaelligste Bereich der Seite. Drumherum darfst du alles
+         umbauen - der Player-Block selbst kommt fertig vom Server.
+         ================================================================== -->
+    <section class="cx-hero">
+      <div class="cx-shell">
+
+        <div class="cx-hero-head cx-reveal">
+          <p class="cx-eyebrow">Livestream</p>
+          <h1 class="cx-hero-title">Herzlich willkommen</h1>
+          <p class="cx-hero-text">
+            Sobald die Übertragung läuft, startet das Video hier automatisch.
+            Den Ton aktivierst du mit einem Klick – Browser blockieren
+            automatischen Ton grundsätzlich.
+          </p>
+        </div>
+
+        <!--
+          Beachte: hier steht bewusst KEIN cx-reveal.
+          Der Einblend-Effekt beim Scrollen (siehe example.js) startet Elemente
+          unsichtbar. Fuer Schmuck ist das schoen - fuer den Player waere es
+          fahrlaessig. Funktionale Bereiche sollen nie von JavaScript abhaengen,
+          um ueberhaupt sichtbar zu sein.
+        -->
+        <div class="cx-player-frame">
+          <!--
+            HIER SETZT DER SERVER EIN (Platzhalter STREAM_PLAYER):
+            der komplette Wiedergabe-Block mit allen Pflicht-Elementen:
+
+              #player          Huelle, dient als Bezugspunkt fuer die Overlays
+              #video           das Videoelement
+              #audio           das Audioelement (nur wenn ein Audiostream
+                               konfiguriert ist)
+              #offline         Overlay "Stream offline"
+              #offline-title   Ueberschrift darin
+              #offline-sub     Zusatzzeile darin (Wartezeit, Hinweise)
+              #audio-controls  Bedienleiste fuer den Ton-Only-Modus
+              #audio-toggle    Start/Pause-Knopf darin
+              #unmute          Overlay "Ton aktivieren"
+
+            PFLICHT. Ohne diesen Platzhalter gibt es keinen Player.
+
+            NICHT SELBST NACHBAUEN: an diesen Elementen haengen Autostart,
+            Ausfallsicherung ueber mehrere Server, Stall-Erkennung,
+            Lautstaerke-Speicherung und die Live-Erkennung. Ein handgeschriebenes
+            <video>-Element bekommt davon nichts.
+
+            GESTALTEN JA, UMBENENNEN NEIN: alle Klassen im Block
+            (.player-wrapper, .video-container, .video-player, .offline-overlay,
+            .offline-box, .audio-controls, .audio-btn, .unmute-overlay,
+            .unmute-btn ...) darfst du in custom.css frei umstylen. Die IDs und
+            die Verschachtelung muessen bleiben. Insbesondere muss #player
+            "position: relative" behalten, sonst rutschen die Overlays weg.
+          -->
+          {{STREAM_PLAYER}}
+        </div>
+
+        <!--
+          HIER SETZT DER SERVER EIN (Platzhalter STREAM_STATUS):
+          die Leiste unter dem Player mit
+
+            #status      Status-Badge, wechselt zwischen den Klassen
+                         .status-online und .status-offline
+            #clients     aktuelle Zuschauerzahl
+            #node-name   Name des ausliefernden Servers
+            #audio-only  Umschalter "nur Audio" (nur wenn beide Streams da sind)
+            #debug-panel Diagnosefeld, nur bei aktiviertem Debug-Modus sichtbar
+
+          OPTIONAL, aber sehr empfohlen. Wichtig: dieser Block gehoert
+          AUSSERHALB von #player (siehe Kommentar ganz oben).
+        -->
+        <!-- Auch hier kein cx-reveal: Status und Zuschauerzahl sind Information,
+             keine Deko - sie muessen sofort und immer sichtbar sein. -->
+        <div class="cx-statusbar">
+          {{STREAM_STATUS}}
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         INHALTSBEREICH
+         Reine Gestaltung, komplett dein Spielfeld. Karten hinzufuegen,
+         entfernen, umsortieren - alles erlaubt.
+         ================================================================== -->
+    <section id="cx-info" class="cx-section">
+      <div class="cx-shell">
+
+        <h2 class="cx-section-title cx-reveal">Gut zu wissen</h2>
+
+        <div class="cx-grid">
+
+          <article class="cx-card cx-reveal">
+            <span class="cx-card-icon" aria-hidden="true">▶</span>
+            <h3 class="cx-card-title">So funktioniert es</h3>
+            <p class="cx-card-text">
+              Der Stream startet von allein, sobald die Übertragung beginnt.
+              Ist die Seite zu früh geöffnet, bleibt sie einfach offen – es
+              wird automatisch umgeschaltet.
+            </p>
+          </article>
+
+          <article class="cx-card cx-reveal">
+            <span class="cx-card-icon" aria-hidden="true">♪</span>
+            <h3 class="cx-card-title">Ton aktivieren</h3>
+            <p class="cx-card-text">
+              Aus Datenschutzgründen startet jedes Video stumm. Ein Klick auf
+              „Ton aktivieren“ genügt. Die Lautstärke wird für den nächsten
+              Besuch gespeichert.
+            </p>
+          </article>
+
+          <article class="cx-card cx-reveal">
+            <span class="cx-card-icon" aria-hidden="true">◎</span>
+            <h3 class="cx-card-title">Bei Störungen</h3>
+            <p class="cx-card-text">
+              Ruckelt das Bild, hilft meist ein Neuladen der Seite. Bei
+              schwacher Verbindung lohnt der Umschalter „nur Audio“ unter dem
+              Player.
+            </p>
+          </article>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         PROGRAMM
+         ================================================================== -->
+    <section id="cx-schedule-section" class="cx-section cx-section-muted">
+      <div class="cx-shell">
+
+        <h2 class="cx-section-title cx-reveal">Nächste Termine</h2>
+
+        <div class="cx-schedule cx-reveal">
+          <!--
+            HIER SETZT DER SERVER EIN (Platzhalter STREAM_SCHEDULE):
+            die Programmkarte mit
+
+              #schedule-card  Huelle, startet mit der Klasse "hidden" und wird
+                              sichtbar, sobald Termine geladen sind
+              #schedule       Liste, wird von app.js mit .schedule-item-Eintraegen
+                              gefuellt
+              #schedule-empty Hinweis, wenn nichts ansteht
+
+            OPTIONAL. Sind keine Termine konfiguriert, ersetzt der Server den
+            Platzhalter durch nichts - dann bleibt dieser Abschnitt leer.
+            Wenn dir das nicht gefaellt, blende die ganze Sektion per
+            JavaScript aus (Beispiel dafuer steht in example.js - es versteckt
+            zusaetzlich den Navigationslink darauf, damit kein toter Link
+            uebrig bleibt).
+
+            Die Eintraege entstehen erst zur Laufzeit. Styling-Ankerpunkte:
+            .schedule-item, .schedule-item.is-today, .schedule-item.is-live,
+            .schedule-date, .schedule-title, .schedule-time, .schedule-tag
+          -->
+          {{STREAM_SCHEDULE}}
+        </div>
+
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ========================================================================
+       FUSSBEREICH
+       ==================================================================== -->
+  <footer class="cx-footer">
+    <div class="cx-shell cx-footer-inner">
+      <!--
+        FOOTER_URL ist ein Attributwert, FOOTER_TEXT und FOOTER_TAGLINE sind Text.
+        Auch hier gilt: ist die Umgebungsvariable nicht gesetzt, bleibt href=""
+        stehen - der Link zeigt dann auf die Seite selbst. Trage entweder eine
+        eigene Adresse ein oder ersetze den Link durch reinen Text.
+      -->
+      <a class="cx-footer-link" href="{{FOOTER_URL}}" target="_blank" rel="noopener noreferrer">{{FOOTER_TEXT}}</a>
+      <span class="cx-footer-sep" aria-hidden="true">•</span>
+      <span class="cx-footer-text">{{FOOTER_TAGLINE}}</span>
+      <!-- Die Jahreszahl traegt example.js nach - so veraltet sie nie. -->
+      <span class="cx-footer-year" data-cx-year></span>
+    </div>
+  </footer>
+
+  <!--
+    HIER SETZT DER SERVER EIN (Platzhalter STREAM_SCRIPTS):
+    genau drei <script>-Elemente in genau dieser Reihenfolge:
+
+      1. hls.js       (die Wiedergabe-Bibliothek, ohne defer)
+      2. app.js       (die gesamte Player-Logik, mit defer)
+      3. custom.js    (dein eigenes Skript, mit defer - laeuft danach)
+
+    PFLICHT. Und zwar moeglichst als letztes vor </body>.
+
+    NICHT SELBST NACHBAUEN: Reihenfolge und defer-Attribute sind entscheidend.
+    app.js bindet sich beim Laden sofort an die IDs aus dem Player-Block; laeuft
+    es zu frueh, findet es nichts. Dein custom.js laeuft garantiert danach - der
+    Seiteninhalt steht dort also bereits vollstaendig zur Verfuegung.
+
+    Eigene <script>-Elemente kannst du danach ergaenzen. Besser ist es, alles in
+    custom.js zu schreiben: das laesst sich im Admin-Bereich bearbeiten, ohne
+    die HTML-Datei erneut hochzuladen.
+  -->
+  {{STREAM_SCRIPTS}}
+
+</body>
+</html>

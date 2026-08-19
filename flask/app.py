@@ -1,6 +1,7 @@
 import ipaddress
 import base64
 import http.client
+import io
 import json
 import os
 import random
@@ -10,7 +11,9 @@ import socket
 import sqlite3
 import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from html import escape as escape_html
 from pathlib import Path
 from threading import Lock, Thread
 from urllib.parse import parse_qs, urlparse
@@ -117,6 +120,77 @@ SCHEDULE_NAME = get_env_default("SCHEDULE_NAME", "default")
 SCHEDULE_FILE = get_env_default(
     "SCHEDULE_FILE", f"/var/www/data/schedule-{SCHEDULE_NAME}.json"
 )
+# Ablageort der vom Admin hochgeladenen Custom-Startseite. Liegt per Default im
+# bereits vorhandenen Bind-Mount ./data und ueberlebt damit Container-Neubauten.
+CUSTOM_ASSETS_DIR = Path(
+    os.getenv("CUSTOM_ASSETS_DIR", "").strip() or "/var/www/data/custom"
+)
+# Die Beispieldateien werden mit dem Image ausgeliefert und nur gelesen.
+CUSTOM_EXAMPLES_DIR = Path(__file__).parent / "custom_examples"
+# Maximale Groesse je hochgeladener Datei (Default 512 KiB).
+CUSTOM_MAX_UPLOAD_BYTES = max(
+    1024,
+    int(os.getenv("CUSTOM_MAX_UPLOAD_BYTES", str(512 * 1024))),
+)
+# Whitelist: Art der Datei -> Dateiname. Der vom Client gelieferte <kind> wird
+# ausschliesslich als Schluessel dieses Dicts benutzt und niemals in einen Pfad
+# interpoliert -> Path-Traversal ist damit ausgeschlossen.
+CUSTOM_ASSET_FILES = {
+    "html": "custom.html",
+    "css": "custom.css",
+    "js": "custom.js",
+}
+CUSTOM_CONFIG_FILENAME = "config.json"
+# Ohne diese drei Platzhalter fehlt der Custom-Seite der Player-Kontrakt aus
+# app.js. Fehlen sie, warnt die Admin-Oberflaeche (kein harter Fehler).
+CUSTOM_REQUIRED_PLACEHOLDERS = (
+    "STREAM_BODY_ATTRS",
+    "STREAM_PLAYER",
+    "STREAM_SCRIPTS",
+)
+# Alle vom Renderer unterstuetzten Platzhalter.
+CUSTOM_PLACEHOLDER_NAMES = (
+    "HTML_ATTRS",
+    "STREAM_BODY_ATTRS",
+    "STREAM_HEAD",
+    "STREAM_PLAYER",
+    "STREAM_SCRIPTS",
+    "STREAM_STATUS",
+    "STREAM_SCHEDULE",
+    "BASE_CSS",
+    "SITE_TITLE",
+    "SITE_SUBTITLE",
+    "PAGE_TITLE",
+    "LOGO_URL",
+    "LOGO_ALT",
+    "FOOTER_TEXT",
+    "FOOTER_URL",
+    "FOOTER_TAGLINE",
+)
+# Erkennt alle Platzhalter in EINEM Durchlauf. Das ist zwingend: bei
+# nacheinander ausgefuehrten str.replace()-Aufrufen wuerde der bereits
+# eingesetzte Inhalt in den folgenden Durchgaengen erneut durchsucht. Ein
+# Platzhalterwert enthaelt aber teilweise Daten aus der Anfrage (z.B. die aus
+# X-Forwarded-Host abgeleitete og:url in {{STREAM_HEAD}}), und escape_html()
+# neutralisiert { und } nicht -- ein Angreifer koennte darueber unauthentifiziert
+# weitere serverseitige Bloecke in die Seite einschleusen. Mit einem einzigen
+# Durchlauf wird eingesetzter Inhalt nie wieder als Platzhalter interpretiert.
+_CUSTOM_PLACEHOLDER_RE = re.compile(
+    r"\{\{(" + "|".join(re.escape(name) for name in CUSTOM_PLACEHOLDER_NAMES) + r")\}\}"
+)
+# Beispieldateien duerfen nur diese Endungen haben und nur aus diesen Zeichen
+# bestehen; der angeforderte Name wird zusaetzlich gegen die real vorhandenen
+# Dateinamen geprueft (Whitelist) -> kein Path-Traversal, keine Header-Injection.
+CUSTOM_EXAMPLE_SUFFIXES = {".html", ".css", ".js", ".json", ".md", ".txt"}
+CUSTOM_EXAMPLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CUSTOM_EXAMPLE_MIMETYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
 STREAMING_HOST = os.getenv("STREAMING_HOST", "").strip()
 # External RTMP ingest port and application name (see nginx.conf `application`),
 # used to show the upload/ingest link in the admin area.
@@ -336,13 +410,9 @@ def render_page_context(debug_enabled: bool) -> dict[str, object]:
     }
 
 
-def render_index(debug_enabled: bool):
-    response = make_response(
-        render_template(
-            "index.html",
-            **render_page_context(debug_enabled),
-        )
-    )
+def apply_viewer_cookie(response):
+    """Setzt das Zuschauer-Cookie. Ohne dieses Cookie verwirft
+    parse_hls_log_line() jede Log-Zeile und der Zaehler bleibt bei 0."""
     current_viewer_cookie = request.cookies.get(HLS_VIEWER_COOKIE, "").strip()
     should_set_viewer_cookie = (not current_viewer_cookie) or bool(HLS_VIEWER_COOKIE_DOMAIN)
     if should_set_viewer_cookie:
@@ -357,6 +427,16 @@ def render_index(debug_enabled: bool):
             domain=HLS_VIEWER_COOKIE_DOMAIN or None,
         )
     return response
+
+
+def render_index(debug_enabled: bool):
+    response = make_response(
+        render_template(
+            "index.html",
+            **render_page_context(debug_enabled),
+        )
+    )
+    return apply_viewer_cookie(response)
 
 
 def admin_authenticated() -> bool:
@@ -379,6 +459,16 @@ def render_admin_login(login_error: str, status_code: int = 200):
 
 @app.get("/")
 def index():
+    # Die Custom-Startseite ersetzt index.html nur, wenn sie aktiviert und
+    # lesbar ist. Jeder Fehler faellt still auf die Standardseite zurueck --
+    # eine kaputte Custom-Datei darf die Startseite nie unbrauchbar machen.
+    # /admin ist davon ohnehin nicht betroffen, es rendert immer admin.html.
+    custom_html = active_custom_html()
+    if custom_html is not None:
+        try:
+            return render_custom_page(False, custom_html)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            app.logger.warning("Custom start page could not be rendered: %s", exc)
     return render_index(False)
 
 
@@ -419,20 +509,778 @@ def render_admin():
             **context,
         )
     )
-    current_viewer_cookie = request.cookies.get(HLS_VIEWER_COOKIE, "").strip()
-    should_set_viewer_cookie = (not current_viewer_cookie) or bool(HLS_VIEWER_COOKIE_DOMAIN)
-    if should_set_viewer_cookie:
-        response.set_cookie(
-            HLS_VIEWER_COOKIE,
-            current_viewer_cookie or secrets.token_urlsafe(18),
-            max_age=60 * 60 * 24 * 30,
-            httponly=True,
-            secure=not APP_DEBUG,
-            samesite="Lax",
-            path="/",
-            domain=HLS_VIEWER_COOKIE_DOMAIN or None,
+    return apply_viewer_cookie(response)
+
+
+# ---------------------------------------------------------------------------
+# Custom-Startseite
+#
+# Der Admin kann eine eigene custom.html (plus custom.css/custom.js) hinterlegen.
+# Die Datei wird NICHT von Jinja gerendert, sondern nur per literaler
+# String-Ersetzung (str.replace) mit fertigen HTML-Bloecken befuellt. Damit ist
+# Server Side Template Injection ausgeschlossen, auch wenn das Custom-HTML
+# Jinja-aehnliche Konstrukte enthaelt.
+# ---------------------------------------------------------------------------
+
+
+def custom_asset_path(kind: str) -> Path:
+    """Pfad zur Custom-Datei fuer <kind>. <kind> dient nur als Schluessel der
+    Whitelist CUSTOM_ASSET_FILES und wird nie in einen Pfad interpoliert."""
+    filename = CUSTOM_ASSET_FILES.get(kind)
+    if filename is None:
+        raise ValueError(f"unknown custom asset kind: {kind}")
+    return CUSTOM_ASSETS_DIR / filename
+
+
+def custom_config_path() -> Path:
+    """Pfad der config.json mit dem Aktiv-Schalter."""
+    return CUSTOM_ASSETS_DIR / CUSTOM_CONFIG_FILENAME
+
+
+def load_custom_config() -> dict[str, object]:
+    """Liest config.json. Fehlt oder bricht die Datei, gilt die Custom-Seite
+    als deaktiviert -- die Standardseite bleibt so immer erreichbar."""
+    try:
+        with open(custom_config_path(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {"enabled": False}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        app.logger.warning("Unable to read custom config %s: %s", custom_config_path(), exc)
+        return {"enabled": False}
+    if not isinstance(data, dict):
+        return {"enabled": False}
+    return {"enabled": bool(data.get("enabled", False))}
+
+
+def save_custom_config(config: dict[str, object]) -> dict[str, object]:
+    """Schreibt config.json atomar (tmp-Datei + os.replace)."""
+    payload = {"enabled": bool(config.get("enabled", False))}
+    target = custom_config_path()
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp, target)
+    except OSError as exc:
+        abort(500, f"Konfiguration konnte nicht gespeichert werden: {exc}")
+    return payload
+
+
+def read_custom_asset_text(kind: str) -> str:
+    """Liest eine Custom-Datei als UTF-8-Text. Fehler werden bewusst an den
+    Aufrufer durchgereicht, damit index() sauber zurueckfallen kann."""
+    return custom_asset_path(kind).read_text(encoding="utf-8")
+
+
+def write_custom_asset(kind: str, text: str) -> None:
+    """Schreibt eine Custom-Datei atomar (tmp-Datei + os.replace)."""
+    target = custom_asset_path(kind)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(tmp, target)
+    except OSError as exc:
+        abort(500, f"Datei konnte nicht gespeichert werden: {exc}")
+
+
+def delete_custom_asset(kind: str) -> bool:
+    """Loescht eine Custom-Datei. True, wenn wirklich etwas geloescht wurde."""
+    target = custom_asset_path(kind)
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        abort(500, f"Datei konnte nicht gelöscht werden: {exc}")
+    return True
+
+
+def missing_required_placeholders(html: str) -> list[str]:
+    """Liefert die Pflicht-Platzhalter, die im Custom-HTML fehlen."""
+    return [
+        f"{{{{{name}}}}}"
+        for name in CUSTOM_REQUIRED_PLACEHOLDERS
+        if f"{{{{{name}}}}}" not in html
+    ]
+
+
+def duplicate_required_placeholders(html: str) -> list[tuple[str, int]]:
+    """Liefert die Pflicht-Platzhalter, die mehr als einmal im Custom-HTML
+    stehen, samt Fundzahl. Jeder Platzhalter wird an allen Fundstellen ersetzt;
+    doppelte Bloecke bedeuten doppelte Element-IDs bzw. doppelt geladene
+    Skripte und damit eine kaputte Seite."""
+    duplicates: list[tuple[str, int]] = []
+    for name in CUSTOM_REQUIRED_PLACEHOLDERS:
+        placeholder = f"{{{{{name}}}}}"
+        count = html.count(placeholder)
+        if count > 1:
+            duplicates.append((placeholder, count))
+    return duplicates
+
+
+def custom_asset_status() -> dict[str, object]:
+    """Status der Custom-Dateien: Groesse, mtime, enabled und Warnungen."""
+    files: dict[str, object] = {}
+    for kind, filename in CUSTOM_ASSET_FILES.items():
+        entry: dict[str, object] = {
+            "name": filename,
+            "exists": False,
+            "size": 0,
+            "mtime": 0.0,
+            "mtime_text": "",
+        }
+        try:
+            info = custom_asset_path(kind).stat()
+        except OSError:
+            pass
+        else:
+            entry["exists"] = True
+            entry["size"] = info.st_size
+            entry["mtime"] = info.st_mtime
+            entry["mtime_text"] = time.strftime(
+                "%d.%m.%Y %H:%M", time.localtime(info.st_mtime)
+            )
+        files[kind] = entry
+
+    enabled = bool(load_custom_config().get("enabled"))
+    warnings: list[str] = []
+    html_text: str | None = None
+    if files["html"]["exists"]:
+        try:
+            html_text = read_custom_asset_text("html")
+        except UnicodeDecodeError:
+            warnings.append(
+                "custom.html ist nicht UTF-8-kodiert und kann nicht ausgeliefert werden."
+            )
+        except OSError as exc:
+            warnings.append(f"custom.html konnte nicht gelesen werden: {exc}")
+
+    if html_text is not None and not html_text.strip():
+        # Leere Datei = kein Inhalt zum Ausliefern. '/' faellt still auf die
+        # Standardseite zurueck, deshalb ist auch "active" unten false.
+        warnings.append(
+            "custom.html ist leer. Es wird weiterhin die Standardseite ausgeliefert."
         )
-    return response
+    elif html_text is not None:
+        for placeholder in missing_required_placeholders(html_text):
+            warnings.append(
+                f"Pflicht-Platzhalter {placeholder} fehlt -- der Player funktioniert "
+                "ohne ihn nicht vollständig."
+            )
+        for placeholder, count in duplicate_required_placeholders(html_text):
+            warnings.append(
+                f"Pflicht-Platzhalter {placeholder} steht {count}-mal in custom.html. "
+                "Er wird an jeder Fundstelle eingesetzt, das erzeugt doppelte "
+                "Element-IDs bzw. doppelt geladene Skripte -- bitte nur einmal "
+                "verwenden."
+            )
+        if "data-admin" in html_text:
+            warnings.append(
+                'custom.html enthält "data-admin". Im Admin-Modus startet der '
+                "Player nicht -- bitte entfernen."
+            )
+    elif enabled and not files["html"]["exists"]:
+        warnings.append(
+            "Die Custom-Seite ist aktiviert, aber es ist keine custom.html hinterlegt. "
+            "Es wird weiterhin die Standardseite ausgeliefert."
+        )
+
+    return {
+        "enabled": enabled,
+        # "active" muss exakt dem entsprechen, was '/' tatsaechlich ausliefert
+        # (siehe custom_page_active): ohne lesbaren, nicht leeren Inhalt bleibt
+        # es bei der Standardseite.
+        "active": bool(enabled and html_text is not None and html_text.strip()),
+        "directory": str(CUSTOM_ASSETS_DIR),
+        "max_bytes": CUSTOM_MAX_UPLOAD_BYTES,
+        "placeholders": [f"{{{{{name}}}}}" for name in CUSTOM_PLACEHOLDER_NAMES],
+        "required_placeholders": [
+            f"{{{{{name}}}}}" for name in CUSTOM_REQUIRED_PLACEHOLDERS
+        ],
+        "files": files,
+        "warnings": warnings,
+    }
+
+
+def active_custom_html() -> str | None:
+    """Liefert den Inhalt der Custom-Startseite, wenn sie ausgeliefert werden
+    soll -- sonst None. Aktivierungspruefung und Lesen stecken bewusst in einer
+    Funktion, damit die Datei pro Anfrage nur einmal gelesen wird."""
+    if not load_custom_config().get("enabled"):
+        return None
+    try:
+        source = read_custom_asset_text("html")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return source if source.strip() else None
+
+
+def custom_page_active() -> bool:
+    """True, wenn die oeffentliche Startseite die Custom-Seite ausliefern soll.
+    Eine fehlende, unlesbare oder inhaltlich leere custom.html gilt als nicht
+    hinterlegt -- sonst wuerde '/' eine weisse Seite mit HTTP 200 ausliefern,
+    statt wie zugesagt still auf index.html zurueckzufallen."""
+    return active_custom_html() is not None
+
+
+def build_custom_placeholders(context: dict[str, object]) -> dict[str, str]:
+    """Baut alle Platzhalterwerte aus demselben Kontext wie die Standardseite,
+    damit Custom- und index.html-Variante identisch versorgt sind."""
+    hls_url = str(context.get("hls_url") or "")
+    audio_hls_url = str(context.get("audio_hls_url") or "")
+    audio_only = bool(context.get("audio_only"))
+    debug_enabled = bool(context.get("debug_enabled"))
+    has_audio = bool(audio_hls_url or audio_only)
+    show_audio_toggle = bool(audio_hls_url and not audio_only)
+    schedule_base_url = str(context.get("schedule_base_url") or "")
+    schedule_name = str(context.get("schedule_name") or "")
+    site_theme = str(context.get("site_theme") or "")
+    site_title = str(context.get("site_title") or "")
+    site_subtitle = str(context.get("site_subtitle") or "")
+    page_title = str(context.get("page_title") or "")
+    logo_url = str(context.get("logo_url") or "")
+    logo_alt = str(context.get("logo_alt") or "")
+    og_image_url = str(context.get("og_image_url") or "")
+    og_url = str(context.get("og_url") or "")
+    favicon_url = str(context.get("favicon_url") or "")
+    favicon_type = str(context.get("favicon_type") or "")
+
+    # --- {{HTML_ATTRS}} ---------------------------------------------------
+    # Exakt die Attribute, die index.html ans <html>-Tag schreibt: data-theme
+    # waehlt das Programm (app.js liest es aus), data-palette die Farbpalette
+    # aus theme.css (:root[data-palette="..."]). Ohne diesen Platzhalter ginge
+    # eine konfigurierte Palette auf der Custom-Seite still verloren.
+    html_attr_parts: list[str] = []
+    if schedule_name:
+        html_attr_parts.append(f'data-theme="{escape_html(schedule_name, quote=True)}"')
+    if site_theme and site_theme != "default":
+        html_attr_parts.append(f'data-palette="{escape_html(site_theme, quote=True)}"')
+    html_attrs = " ".join(html_attr_parts)
+
+    # --- {{STREAM_BODY_ATTRS}} -------------------------------------------
+    # Exakt die Attribute aus index.html, zusaetzlich data-schedule-url (macht
+    # das Programm unabhaengig vom <html data-theme>). data-admin wird bewusst
+    # NIE gesetzt: im Admin-Modus startet der Player nicht.
+    attrs: list[str] = []
+    if not audio_only:
+        attrs.append(f'data-hls-url="{escape_html(hls_url, quote=True)}"')
+    if audio_hls_url:
+        attrs.append(f'data-audio-hls-url="{escape_html(audio_hls_url, quote=True)}"')
+    attrs.append(f'data-audio-only="{"1" if audio_only else "0"}"')
+    attrs.append(
+        'data-local-node-name="'
+        f'{escape_html(str(context.get("local_satellite_name") or ""), quote=True)}"'
+    )
+    attrs.append(f'data-status-url="{escape_html(url_for("status"), quote=True)}"')
+    attrs.append(
+        f'data-audio-status-url="{escape_html(url_for("audio_status"), quote=True)}"'
+    )
+    attrs.append(
+        f'data-client-log-url="{escape_html(url_for("client_log"), quote=True)}"'
+    )
+    attrs.append(f'data-debug="{"1" if debug_enabled else "0"}"')
+    if schedule_base_url:
+        attrs.append(
+            f'data-schedule-base-url="{escape_html(schedule_base_url, quote=True)}"'
+        )
+        schedule_url = f'{schedule_base_url.rstrip("/")}/schedule-{schedule_name}.json'
+        attrs.append(f'data-schedule-url="{escape_html(schedule_url, quote=True)}"')
+    attrs.append(
+        f'data-scaleway-enabled="{"1" if context.get("scaleway_enabled") else "0"}"'
+    )
+    attrs.append(
+        'data-scaleway-default-zone="'
+        f'{escape_html(str(context.get("scaleway_default_zone") or ""), quote=True)}"'
+    )
+    attrs.append(
+        'data-scaleway-default-type="'
+        f'{escape_html(str(context.get("scaleway_default_type") or ""), quote=True)}"'
+    )
+    attrs.append(
+        'data-scaleway-server-limit="'
+        f'{escape_html(str(context.get("scaleway_server_limit") or ""), quote=True)}"'
+    )
+    body_attrs = " ".join(attrs)
+
+    # --- {{BASE_CSS}} / {{STREAM_HEAD}} ----------------------------------
+    base_css = "\n".join(
+        [
+            '<link rel="stylesheet" href="'
+            f'{escape_html(url_for("static", filename="css/style.css"), quote=True)}" />',
+            '<link rel="stylesheet" href="'
+            f'{escape_html(url_for("static", filename="css/theme.css"), quote=True)}" />',
+        ]
+    )
+    head_parts = [
+        '<meta charset="utf-8" />',
+        '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />',
+        '<meta name="color-scheme" content="light dark" />',
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{escape_html(page_title, quote=True)}" />',
+    ]
+    if site_subtitle:
+        head_parts.append(
+            f'<meta property="og:description" content="{escape_html(site_subtitle, quote=True)}" />'
+        )
+    if og_url:
+        head_parts.append(
+            f'<meta property="og:url" content="{escape_html(og_url, quote=True)}" />'
+        )
+    if og_image_url:
+        head_parts.append(
+            f'<meta property="og:image" content="{escape_html(og_image_url, quote=True)}" />'
+        )
+        head_parts.append('<meta name="twitter:card" content="summary_large_image" />')
+        head_parts.append(
+            f'<meta name="twitter:image" content="{escape_html(og_image_url, quote=True)}" />'
+        )
+    head_parts.append('<link rel="preconnect" href="https://fonts.googleapis.com" />')
+    head_parts.append('<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />')
+    head_parts.append(
+        '<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700'
+        '&amp;family=Crimson+Text:ital@0;1&amp;display=swap" rel="stylesheet" />'
+    )
+    head_parts.append(base_css)
+    head_parts.append(
+        f'<link rel="icon" href="{escape_html(favicon_url, quote=True)}" '
+        f'type="{escape_html(favicon_type, quote=True)}" />'
+    )
+    head_parts.append(
+        '<link rel="stylesheet" href="'
+        f'{escape_html(url_for("custom_style"), quote=True)}" />'
+    )
+    stream_head = "\n".join(head_parts)
+
+    # --- {{STREAM_PLAYER}} -----------------------------------------------
+    # 1:1 der Player-Block aus index.html. #offline muss Kind von #player
+    # bleiben, sonst liegt das Overlay nicht ueber dem Video.
+    player_parts = ['<div class="player-wrapper" id="player">']
+    if not audio_only:
+        player_parts.append('  <div class="video-container">')
+        player_parts.append(
+            '    <video id="video" controls autoplay muted playsinline class="video-player"></video>'
+        )
+        player_parts.append("  </div>")
+    if has_audio:
+        player_parts.append('  <audio id="audio" playsinline preload="none"></audio>')
+    player_parts.extend(
+        [
+            '  <div id="offline" class="offline-overlay hidden">',
+            '    <div class="offline-box">',
+            '      <svg class="offline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">',
+            '        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" '
+            'd="M12 8v4m0 4v.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />',
+            "      </svg>",
+            '      <h2 id="offline-title">Stream offline</h2>',
+            '      <p id="offline-sub"></p>',
+            "    </div>",
+            "  </div>",
+        ]
+    )
+    if has_audio:
+        eq_bars = "".join("<span></span>" for _ in range(20))
+        player_parts.extend(
+            [
+                '  <div id="audio-controls" class="audio-controls hidden" aria-live="polite">',
+                '    <button type="button" id="audio-toggle" class="audio-btn" aria-label="Audio pausieren">',
+                '      <span class="audio-orbit audio-orbit--outer" aria-hidden="true"></span>',
+                '      <span class="audio-toggle-content">',
+                '        <svg viewBox="0 0 24 24" aria-hidden="true" class="audio-toggle-icon">',
+                '          <path d="M6 5h4v14H6zm8 0h4v14h-4z"/>',
+                "        </svg>",
+                '        <span class="audio-label">Audio starten</span>',
+                "      </span>",
+                "    </button>",
+                '    <div class="audio-visualizer">',
+                f'      <div class="audio-eq" aria-hidden="true">{eq_bars}</div>',
+                "    </div>",
+                "  </div>",
+            ]
+        )
+    # Der Unmute-Button muss der erste <button> in #unmute sein
+    # (app.js bindet per querySelector("button")).
+    player_parts.extend(
+        [
+            '  <div id="unmute" class="unmute-overlay hidden">',
+            '    <button type="button" class="unmute-btn" aria-label="Ton aktivieren">',
+            '      <svg viewBox="0 0 24 24" fill="currentColor">',
+            '        <path d="M4 9v6h4l5 4V5L8 9H4zm11.5 3a4.5 4.5 0 0 0-2.25-3.9v7.8A4.5 4.5 0 0 0 15.5 12zm0-7a9.5 9.5 0 0 1 0 14v-2a7.5 7.5 0 0 0 0-10V5z"/>',
+            "      </svg>",
+            "      <span>Ton aktivieren</span>",
+            "    </button>",
+            "  </div>",
+            "</div>",
+        ]
+    )
+    stream_player = "\n".join(player_parts)
+
+    # --- {{STREAM_STATUS}} -----------------------------------------------
+    # Muss ausserhalb von #player stehen: bei Mehrfach-Tabs ersetzt app.js den
+    # kompletten #player-Teilbaum und wuerde Status/Zaehler mitreissen.
+    status_parts = [
+        '<div class="player-controls">',
+        '  <div class="control-left">',
+        '    <div id="status" class="status-badge status-offline">● Offline</div>',
+        '    <span class="viewer-count">',
+        '      <span id="clients">👥 0 Online</span>',
+        "    </span>",
+        f'    <span id="node-name" class="node-name-tag">'
+        f'{escape_html(str(context.get("local_satellite_name") or ""))}</span>',
+        "  </div>",
+        '  <div class="control-right">',
+    ]
+    if show_audio_toggle:
+        # Reihenfolge input -> .toggle-box -> .toggle-label ist Pflicht,
+        # style.css selektiert ueber Geschwister-Kombinatoren.
+        status_parts.extend(
+            [
+                '    <label class="control-toggle">',
+                '      <input type="checkbox" id="audio-only" />',
+                '      <span class="toggle-box"></span>',
+                '      <span class="toggle-label">nur Audio</span>',
+                "    </label>",
+            ]
+        )
+    status_parts.extend(
+        [
+            "  </div>",
+            "</div>",
+            '<div id="debug-panel" class="debug-panel hidden" aria-live="polite"></div>',
+        ]
+    )
+    stream_status = "\n".join(status_parts)
+
+    # --- {{STREAM_SCHEDULE}} ---------------------------------------------
+    stream_schedule = ""
+    if context.get("show_schedule"):
+        stream_schedule = "\n".join(
+            [
+                '<div id="schedule-card" class="info-card card-secondary hidden">',
+                '  <div class="card-header">',
+                '    <h2 class="card-title">',
+                '      <svg class="card-icon-inline" viewBox="0 0 24 24" fill="none" stroke="currentColor">',
+                '        <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>',
+                '        <line x1="16" y1="2" x2="16" y2="6"></line>',
+                '        <line x1="8" y1="2" x2="8" y2="6"></line>',
+                '        <line x1="3" y1="10" x2="21" y2="10"></line>',
+                "      </svg>",
+                "      Gottesdienste",
+                "    </h2>",
+                "  </div>",
+                '  <div id="schedule" class="schedule-list"></div>',
+                '  <p id="schedule-empty" class="schedule-empty" hidden>Derzeit keine Termine veröffentlicht.</p>',
+                '  <p class="card-footnote">Änderungen vorbehalten</p>',
+                "</div>",
+            ]
+        )
+
+    # --- {{STREAM_SCRIPTS}} ----------------------------------------------
+    # Reihenfolge ist Pflicht: hls.js klassisch, danach app.js und custom.js
+    # jeweils mit defer, damit custom.js erst nach app.js laeuft.
+    stream_scripts = "\n".join(
+        [
+            '<script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>',
+            '<script src="'
+            f'{escape_html(url_for("static", filename="js/app.js"), quote=True)}" defer></script>',
+            f'<script src="{escape_html(url_for("custom_script"), quote=True)}" defer></script>',
+        ]
+    )
+
+    return {
+        "HTML_ATTRS": html_attrs,
+        "STREAM_BODY_ATTRS": body_attrs,
+        "STREAM_HEAD": stream_head,
+        "STREAM_PLAYER": stream_player,
+        "STREAM_SCRIPTS": stream_scripts,
+        "STREAM_STATUS": stream_status,
+        "STREAM_SCHEDULE": stream_schedule,
+        "BASE_CSS": base_css,
+        "SITE_TITLE": escape_html(site_title),
+        "SITE_SUBTITLE": escape_html(site_subtitle),
+        "PAGE_TITLE": escape_html(page_title),
+        "LOGO_URL": escape_html(logo_url, quote=True),
+        "LOGO_ALT": escape_html(logo_alt, quote=True),
+        "FOOTER_TEXT": escape_html(str(context.get("footer_text") or "")),
+        "FOOTER_URL": escape_html(str(context.get("footer_url") or ""), quote=True),
+        "FOOTER_TAGLINE": escape_html(str(context.get("footer_tagline") or "")),
+    }
+
+
+def render_custom_page(debug_enabled: bool, source: str | None = None):
+    """Rendert die Custom-Startseite. Die Platzhalter werden LITERAL ersetzt --
+    bewusst kein render_template_string(), damit aus dem Custom-HTML keine
+    Template-Injection werden kann. 'source' erspart ein zweites Lesen, wenn
+    der Aufrufer den Inhalt schon hat (siehe active_custom_html)."""
+    if source is None:
+        source = read_custom_asset_text("html")
+    if not source.strip():
+        # Eine leere custom.html darf nie als Seite ausgeliefert werden; der
+        # Aufrufer faengt den ValueError und nimmt die Standardseite.
+        raise ValueError("custom.html ist leer")
+    placeholders = build_custom_placeholders(render_page_context(debug_enabled))
+    # Ein einziger Durchlauf ueber die Quelle (siehe _CUSTOM_PLACEHOLDER_RE):
+    # nacheinander ausgefuehrte Ersetzungen wuerden bereits eingesetzte Bloecke
+    # erneut durchsuchen und damit anfragegesteuerten Inhalt -- z.B. die aus
+    # X-Forwarded-Host abgeleitete og:url in {{STREAM_HEAD}} -- selbst wieder
+    # als Platzhalter interpretieren. Das Lambda liefert den Ersatztext
+    # woertlich; Backslashes und \1-Gruppenreferenzen darin bleiben so wirkungslos.
+    source = _CUSTOM_PLACEHOLDER_RE.sub(
+        lambda match: placeholders[match.group(1)], source
+    )
+    response = make_response(source)
+    response.headers["Content-Type"] = "text/html; charset=utf-8"
+    return apply_viewer_cookie(response)
+
+
+def require_custom_kind(kind: str) -> str:
+    """Prueft <kind> gegen die Whitelist, bevor daraus ein Pfad wird."""
+    if kind not in CUSTOM_ASSET_FILES:
+        abort(404, "Unbekannter Dateityp.")
+    return kind
+
+
+def read_custom_upload_text() -> str:
+    """Liest den Upload-Body als UTF-8-Text. Akzeptiert sowohl einen rohen
+    Textbody als auch {"content": "..."} als JSON."""
+    limit = CUSTOM_MAX_UPLOAD_BYTES
+    if request.content_length is not None and request.content_length > limit:
+        abort(413, f"Die Datei ist zu groß (Maximum {limit} Bytes).")
+    raw = request.get_data(cache=False)
+    if len(raw) > limit:
+        abort(413, f"Die Datei ist zu groß (Maximum {limit} Bytes).")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        abort(400, "Die Datei muss UTF-8-kodiert sein.")
+    if (request.mimetype or "").lower() == "application/json":
+        try:
+            payload = json.loads(text) if text.strip() else None
+        except json.JSONDecodeError:
+            abort(400, "Ungültiger JSON-Body.")
+        if not isinstance(payload, dict) or "content" not in payload:
+            abort(400, 'Es wird ein JSON-Objekt mit dem Feld "content" erwartet.')
+        content = payload.get("content")
+        if not isinstance(content, str):
+            abort(400, 'Das Feld "content" muss Text sein.')
+        text = content
+        if len(text.encode("utf-8")) > limit:
+            abort(413, f"Die Datei ist zu groß (Maximum {limit} Bytes).")
+    return text
+
+
+def list_custom_examples() -> list[dict[str, object]]:
+    """Listet die mitgelieferten Beispieldateien (nicht rekursiv). Die Namen
+    stammen aus dem Verzeichnis selbst und dienen als Whitelist."""
+    entries: list[dict[str, object]] = []
+    try:
+        candidates = sorted(CUSTOM_EXAMPLES_DIR.iterdir())
+    except FileNotFoundError:
+        # Ohne mitgeliefertes Beispielverzeichnis gibt es schlicht nichts zu tun.
+        return entries
+    except OSError as exc:
+        app.logger.warning("Unable to list custom examples %s: %s", CUSTOM_EXAMPLES_DIR, exc)
+        return entries
+    for path in candidates:
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in CUSTOM_EXAMPLE_SUFFIXES:
+            continue
+        if not CUSTOM_EXAMPLE_NAME_RE.match(path.name):
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        entries.append(
+            {
+                "name": path.name,
+                "size": info.st_size,
+                "mtime": info.st_mtime,
+                "url": url_for("custom_example_download", name=path.name),
+            }
+        )
+    return entries
+
+
+def custom_example_path(name: str) -> Path | None:
+    """Loest einen Beispielnamen auf. Nur exakte Treffer aus der Verzeichnis-
+    Whitelist sind erlaubt -- Path-Traversal ist damit ausgeschlossen."""
+    allowed = {str(entry["name"]) for entry in list_custom_examples()}
+    if name not in allowed:
+        return None
+    return CUSTOM_EXAMPLES_DIR / name
+
+
+@app.get("/api/custom")
+def custom_status():
+    require_admin()
+    return jsonify(custom_asset_status())
+
+
+@app.get("/api/custom/<kind>")
+def custom_load(kind):
+    require_admin()
+    require_custom_kind(kind)
+    try:
+        content = read_custom_asset_text(kind)
+    except FileNotFoundError:
+        abort(404, "Die Datei ist nicht hinterlegt.")
+    except UnicodeDecodeError:
+        abort(400, "Die Datei ist nicht UTF-8-kodiert.")
+    except OSError as exc:
+        abort(500, f"Datei konnte nicht gelesen werden: {exc}")
+    # Bewusst als text/plain: der Inhalt landet im Editor und soll vom Browser
+    # nie als HTML/JS dieser Origin ausgefuehrt werden.
+    return Response(
+        content,
+        content_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.put("/api/custom/<kind>")
+def custom_save(kind):
+    require_admin()
+    require_custom_kind(kind)
+    text = read_custom_upload_text()
+    # Ein leerer Body wuerde die Datei auf 0 Bytes kuerzen: die Datei waere dann
+    # scheinbar hinterlegt, aber wirkungslos. Loeschen ist dafuer der richtige
+    # Weg (DELETE), deshalb hier ein harter Fehler statt eines stillen Truncate.
+    if not text.strip():
+        abort(400, "Der Inhalt ist leer. Zum Entfernen bitte die Datei löschen.")
+    write_custom_asset(kind, text)
+    return jsonify(custom_asset_status())
+
+
+@app.delete("/api/custom/<kind>")
+def custom_delete(kind):
+    require_admin()
+    require_custom_kind(kind)
+    removed = delete_custom_asset(kind)
+    payload = custom_asset_status()
+    payload["removed"] = removed
+    return jsonify(payload)
+
+
+@app.post("/api/custom/enabled")
+def custom_set_enabled():
+    require_admin()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or "enabled" not in payload:
+        abort(400, 'Es wird ein JSON-Objekt mit dem Feld "enabled" erwartet.')
+    value = payload.get("enabled")
+    if isinstance(value, bool):
+        enabled = value
+    elif isinstance(value, int):
+        enabled = bool(value)
+    elif isinstance(value, str):
+        enabled = parse_bool(value)
+    else:
+        abort(400, 'Das Feld "enabled" muss ein Wahrheitswert sein.')
+    save_custom_config({"enabled": enabled})
+    return jsonify(custom_asset_status())
+
+
+@app.get("/api/custom/examples")
+def custom_example_list():
+    require_admin()
+    return jsonify({"examples": list_custom_examples()})
+
+
+@app.get("/api/custom/examples.zip")
+def custom_examples_zip():
+    require_admin()
+    entries = list_custom_examples()
+    if not entries:
+        abort(404, "Es sind keine Beispieldateien vorhanden.")
+    buffer = io.BytesIO()
+    try:
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for entry in entries:
+                name = str(entry["name"])
+                archive.writestr(name, (CUSTOM_EXAMPLES_DIR / name).read_bytes())
+    except OSError as exc:
+        abort(500, f"Beispieldateien konnten nicht gelesen werden: {exc}")
+    return Response(
+        buffer.getvalue(),
+        mimetype="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="custom-examples.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/custom/examples/<name>")
+def custom_example_download(name):
+    require_admin()
+    path = custom_example_path(name)
+    if path is None:
+        abort(404, "Unbekannte Beispieldatei.")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        abort(500, f"Beispieldatei konnte nicht gelesen werden: {exc}")
+    return Response(
+        data,
+        # content_type statt mimetype: sonst haengt Werkzeug an text/* ein
+        # zweites "; charset=utf-8" an.
+        content_type=CUSTOM_EXAMPLE_MIMETYPES.get(
+            path.suffix.lower(), "text/plain; charset=utf-8"
+        ),
+        headers={
+            "Content-Disposition": f'attachment; filename="{path.name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/admin/custom/preview")
+def custom_preview():
+    require_admin()
+    # Die Vorschau ignoriert den Aktiv-Schalter, liefert sonst aber exakt
+    # dieselbe Seite wie '/' (insbesondere ohne data-admin).
+    try:
+        return render_custom_page(False)
+    except FileNotFoundError:
+        abort(404, "Es ist keine custom.html hinterlegt.")
+    except UnicodeDecodeError:
+        abort(400, "custom.html ist nicht UTF-8-kodiert.")
+    except ValueError:
+        # UnicodeDecodeError ist selbst ein ValueError und wird oben schon
+        # abgefangen -- hier bleibt der Fall "Datei ohne Inhalt".
+        abort(400, "custom.html ist leer.")
+    except OSError as exc:
+        abort(500, f"custom.html konnte nicht gelesen werden: {exc}")
+
+
+def custom_public_asset_response(kind: str, content_type: str):
+    """Liefert custom.css/custom.js oeffentlich aus. Fehlt die Datei, wird ein
+    leerer Body mit 200 zurueckgegeben, damit die Seite keine 404-Fehler wirft."""
+    try:
+        body = read_custom_asset_text(kind)
+    except (OSError, UnicodeDecodeError):
+        body = ""
+    # content_type statt mimetype: sonst haengt Werkzeug an text/* ein zweites
+    # "; charset=utf-8" an.
+    return Response(body, content_type=content_type, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/custom/style.css")
+def custom_style():
+    return custom_public_asset_response("css", "text/css; charset=utf-8")
+
+
+@app.get("/custom/script.js")
+def custom_script():
+    return custom_public_asset_response("js", "application/javascript; charset=utf-8")
+
+
 def is_live() -> bool:
     hls_path = Path(HLS_DIR) / f"{STREAM_NAME}.m3u8"
     if not hls_path.exists():

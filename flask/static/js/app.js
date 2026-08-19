@@ -1442,6 +1442,407 @@ const initScheduleEditor = async () => {
   }
 };
 
+/* ============================================================================
+   EIGENES DESIGN (Admin)
+
+   Verwaltet die drei Custom-Dateien (custom.html/custom.css/custom.js) ueber
+   /api/custom. Laeuft ausschliesslich im Admin-Modus und nur, wenn die Sektion
+   auch wirklich im DOM steht — auf der oeffentlichen Seite bleiben alle
+   Lookups null und der Abschnitt macht nichts.
+   ============================================================================ */
+
+const customSection = document.getElementById("custom-section");
+const customEnabledToggle = document.getElementById("custom-enabled");
+const customStatusEl = document.getElementById("custom-status");
+const customWarningsEl = document.getElementById("custom-warnings");
+const customExamplesListEl = document.getElementById("custom-examples-list");
+const customKinds = ["html", "css", "js"];
+const customKindLabels = { html: "HTML", css: "CSS", js: "JavaScript" };
+const customFileNames = { html: "custom.html", css: "custom.css", js: "custom.js" };
+// Fallback-Routen, ueber die sich der gespeicherte Inhalt nachladen laesst,
+// solange /api/custom nur Metadaten liefert.
+const customContentUrls = { html: "/api/custom/html", css: "/custom/style.css", js: "/custom/script.js" };
+const customDefaultMaxBytes = 512 * 1024;
+const customDateTimeFormatter = new Intl.DateTimeFormat(scheduleLocale, {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit"
+});
+
+// Pro Dateityp die zusammengehoerenden Bedienelemente einsammeln.
+const customEditors = {};
+customKinds.forEach((kind) => {
+  customEditors[kind] = {
+    text: document.getElementById(`custom-text-${kind}`),
+    file: document.getElementById(`custom-file-${kind}`),
+    meta: document.getElementById(`custom-meta-${kind}`),
+    save: document.querySelector(`[data-custom-save="${kind}"]`),
+    remove: document.querySelector(`[data-custom-delete="${kind}"]`)
+  };
+});
+
+// Textfelder, die der Admin angefasst hat, werden beim Neuladen nicht ueberschrieben.
+const customDirty = { html: false, css: false, js: false };
+let customMaxBytes = customDefaultMaxBytes;
+let customExamples = [];
+
+const setCustomStatus = (message, isError = false) => {
+  if (!customStatusEl) return;
+  customStatusEl.textContent = message;
+  customStatusEl.classList.toggle("scw-status-error", !!isError);
+};
+
+const formatCustomBytes = (bytes) => {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return "";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} kB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+// mtime kommt entweder als Unix-Zeit (Sekunden) oder als ISO-String.
+const formatCustomTimestamp = (value) => {
+  if (value === null || value === undefined || value === "") return "";
+  const raw = String(value).trim();
+  const date = /^\d+(\.\d+)?$/.test(raw) ? new Date(Number(raw) * 1000) : new Date(raw);
+  if (Number.isNaN(date.getTime())) return "";
+  return customDateTimeFormatter.format(date);
+};
+
+// Die Antwort von /api/custom wird tolerant gelesen: Dateien duerfen als Objekt
+// (files.html) oder als Liste ([{kind: "html", …}]) kommen.
+const readCustomFileInfo = (payload, kind) => {
+  const files = payload?.files;
+  if (Array.isArray(files)) {
+    return files.find((item) => item?.kind === kind || item?.name === customFileNames[kind]) || null;
+  }
+  if (files && typeof files === "object" && files[kind]) return files[kind];
+  if (payload && typeof payload[kind] === "object") return payload[kind];
+  return null;
+};
+
+const customFileExists = (info) => {
+  if (!info) return false;
+  if (typeof info.exists === "boolean") return info.exists;
+  return info.size !== undefined && info.size !== null;
+};
+
+// "enabled" ist nur der Schalter — ob Besucher die eigene Seite wirklich zu
+// sehen bekommen, sagt allein "active" aus dem Status. Fehlt das Feld (aeltere
+// Antwort), wird es aus Schalter und vorhandener custom.html abgeleitet.
+const customStateIsActive = (payload) => {
+  if (typeof payload?.active === "boolean") return payload.active;
+  return !!payload?.enabled && customFileExists(readCustomFileInfo(payload, "html"));
+};
+
+// Statuszeile fuer die drei moeglichen Zustaende: aktiv, eingeschaltet aber
+// unvollstaendig, ausgeschaltet.
+const customStateMessage = (payload) => {
+  if (!payload?.enabled) {
+    return "Eigenes Design ist deaktiviert — die Standard-Startseite ist aktiv.";
+  }
+  if (customStateIsActive(payload)) {
+    return "Eigenes Design ist aktiv — Besucher sehen die eigene Startseite.";
+  }
+  return "Eigenes Design ist eingeschaltet, aber es fehlt eine brauchbare custom.html — Besucher sehen weiterhin die Standard-Startseite.";
+};
+
+// Warnungen zu fehlenden Pflicht-Platzhaltern einsammeln (Freitext oder Liste
+// der Platzhalternamen).
+const collectCustomWarnings = (payload) => {
+  const messages = [];
+  const pushWarning = (item) => {
+    if (!item) return;
+    const text = typeof item === "string" ? item : (item.message || item.text || "");
+    if (text) messages.push(text);
+  };
+  const pushMissing = (list) => {
+    const names = (Array.isArray(list) ? list : []).map((item) => String(item)).filter(Boolean);
+    if (names.length) {
+      messages.push(`Pflicht-Platzhalter fehlen in custom.html: ${names.join(", ")}`);
+    }
+  };
+  const htmlInfo = readCustomFileInfo(payload, "html");
+  (Array.isArray(payload?.warnings) ? payload.warnings : []).forEach(pushWarning);
+  (Array.isArray(htmlInfo?.warnings) ? htmlInfo.warnings : []).forEach(pushWarning);
+  pushMissing(payload?.missing_placeholders);
+  pushMissing(htmlInfo?.missing_placeholders);
+  return messages;
+};
+
+const renderCustomWarnings = (messages) => {
+  if (!customWarningsEl) return;
+  if (!messages.length) {
+    customWarningsEl.textContent = "";
+    customWarningsEl.classList.add("hidden");
+    return;
+  }
+  customWarningsEl.textContent = messages.join(" · ");
+  customWarningsEl.classList.remove("hidden");
+};
+
+// Inhalt einer gespeicherten Datei best-effort nachladen, damit der Admin sie
+// direkt bearbeiten kann. Schlaegt das fehl, bleibt das Textfeld einfach leer.
+const loadCustomContent = async (kind, info) => {
+  const parts = customEditors[kind];
+  if (!parts?.text || customDirty[kind]) return;
+  if (typeof info?.content === "string") {
+    parts.text.value = info.content;
+    return;
+  }
+  if (!customFileExists(info)) {
+    parts.text.value = "";
+    return;
+  }
+  try {
+    const response = await fetch(customContentUrls[kind], { cache: "no-store" });
+    if (!response.ok) return;
+    const text = await response.text();
+    // Leere Antwort (z. B. deaktivierte Auslieferung) darf das Textfeld nicht leeren.
+    if (!text || customDirty[kind]) return;
+    parts.text.value = text;
+  } catch (error) {
+    debugLog(`custom content fetch failed (${kind}): ${error?.message || error}`);
+  }
+};
+
+const applyCustomState = (payload) => {
+  const limit = Number(payload?.max_upload_bytes || payload?.max_bytes || 0);
+  customMaxBytes = Number.isFinite(limit) && limit > 0 ? limit : customDefaultMaxBytes;
+  if (customEnabledToggle) customEnabledToggle.checked = !!payload?.enabled;
+  customKinds.forEach((kind) => {
+    const info = readCustomFileInfo(payload, kind);
+    const parts = customEditors[kind];
+    if (parts?.meta) {
+      if (!customFileExists(info)) {
+        parts.meta.textContent = "nicht vorhanden";
+        parts.meta.classList.add("custom-file-missing");
+      } else {
+        const details = [customFileNames[kind], formatCustomBytes(info.size)];
+        const changed = formatCustomTimestamp(info.mtime ?? info.modified ?? info.modified_at);
+        if (changed) details.push(`geändert ${changed}`);
+        parts.meta.textContent = details.filter(Boolean).join(" · ");
+        parts.meta.classList.remove("custom-file-missing");
+      }
+    }
+    void loadCustomContent(kind, info);
+  });
+  renderCustomWarnings(collectCustomWarnings(payload));
+};
+
+// Gibt den frisch geladenen Status zurueck, damit die Aufrufer ihre eigene
+// Meldung um den tatsaechlichen Zustand ergaenzen koennen (null bei Fehler).
+const fetchCustomState = async ({ quiet = false } = {}) => {
+  if (!customSection) return null;
+  if (!quiet) setCustomStatus("Eigenes Design wird geladen …");
+  try {
+    const payload = await scalewayRequest("/api/custom");
+    applyCustomState(payload);
+    if (!quiet) setCustomStatus(customStateMessage(payload));
+    return payload;
+  } catch (error) {
+    setCustomStatus(`Status konnte nicht geladen werden: ${error.message}`, true);
+    return null;
+  }
+};
+
+// Der Inhalt wird zuerst als reiner UTF-8-Text gesendet. Erwartet der Server
+// stattdessen JSON, lehnt er den Text sauber ab und der zweite Versuch greift.
+const putCustomFile = async (kind, content) => {
+  const url = `/api/custom/${kind}`;
+  try {
+    return await scalewayRequest(url, {
+      method: "PUT",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: content
+    });
+  } catch (error) {
+    return scalewayRequest(url, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content })
+    });
+  }
+};
+
+const saveCustomFile = async (kind) => {
+  const parts = customEditors[kind];
+  if (!parts?.text) return;
+  const label = customKindLabels[kind];
+  const content = parts.text.value;
+  if (!content.trim()) {
+    setCustomStatus(`${label}: Das Textfeld ist leer. Zum Entfernen bitte „Löschen“ verwenden.`, true);
+    return;
+  }
+  const byteLength = new TextEncoder().encode(content).length;
+  if (byteLength > customMaxBytes) {
+    setCustomStatus(`${label}: Inhalt ist zu groß (${formatCustomBytes(byteLength)}, erlaubt sind ${formatCustomBytes(customMaxBytes)}).`, true);
+    return;
+  }
+  setCustomStatus(`${label} wird gespeichert …`);
+  if (parts.save) parts.save.disabled = true;
+  try {
+    await putCustomFile(kind, content);
+    customDirty[kind] = false;
+    const saved = `${customFileNames[kind]} gespeichert (${formatCustomBytes(byteLength)}).`;
+    // Erst der neu geladene Status verraet, ob die eigene Seite jetzt wirklich
+    // ausgeliefert wird.
+    const payload = await fetchCustomState({ quiet: true });
+    if (payload) setCustomStatus(`${saved} ${customStateMessage(payload)}`);
+    else setCustomStatus(`${saved} Der aktuelle Zustand konnte nicht geladen werden.`, true);
+  } catch (error) {
+    setCustomStatus(`${label} konnte nicht gespeichert werden: ${error.message}`, true);
+  } finally {
+    if (parts.save) parts.save.disabled = false;
+  }
+};
+
+const deleteCustomFile = async (kind) => {
+  const parts = customEditors[kind];
+  const label = customKindLabels[kind];
+  if (!window.confirm(`${customFileNames[kind]} wirklich löschen?`)) return;
+  setCustomStatus(`${customFileNames[kind]} wird gelöscht …`);
+  if (parts?.remove) parts.remove.disabled = true;
+  try {
+    await scalewayRequest(`/api/custom/${kind}`, { method: "DELETE" });
+    if (parts?.text) parts.text.value = "";
+    customDirty[kind] = false;
+    const removed = `${customFileNames[kind]} gelöscht.`;
+    // Nach dem Loeschen von custom.html faellt die Seite ggf. auf die
+    // Standard-Startseite zurueck — das sagt nur der neue Status.
+    const payload = await fetchCustomState({ quiet: true });
+    if (payload) setCustomStatus(`${removed} ${customStateMessage(payload)}`);
+    else setCustomStatus(`${removed} Der aktuelle Zustand konnte nicht geladen werden.`, true);
+  } catch (error) {
+    setCustomStatus(`${label} konnte nicht gelöscht werden: ${error.message}`, true);
+  } finally {
+    if (parts?.remove) parts.remove.disabled = false;
+  }
+};
+
+const setCustomEnabled = async (enabled) => {
+  setCustomStatus(enabled ? "Eigenes Design wird aktiviert …" : "Eigenes Design wird deaktiviert …");
+  if (customEnabledToggle) customEnabledToggle.disabled = true;
+  try {
+    await scalewayRequest("/api/custom/enabled", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled })
+    });
+    // Der Schalter allein sagt nichts darueber aus, was Besucher sehen —
+    // deshalb erst den frischen Status holen und daraus die Meldung bilden.
+    const payload = await fetchCustomState({ quiet: true });
+    if (payload) setCustomStatus(customStateMessage(payload));
+  } catch (error) {
+    if (customEnabledToggle) customEnabledToggle.checked = !enabled;
+    setCustomStatus(`Umschalten fehlgeschlagen: ${error.message}`, true);
+  } finally {
+    if (customEnabledToggle) customEnabledToggle.disabled = false;
+  }
+};
+
+const renderCustomExamplesList = (emptyMessage = "Keine Beispieldateien hinterlegt.") => {
+  if (!customExamplesListEl) return;
+  customExamplesListEl.innerHTML = "";
+  if (!customExamples.length) {
+    const empty = document.createElement("li");
+    empty.className = "empty-state";
+    empty.textContent = emptyMessage;
+    customExamplesListEl.appendChild(empty);
+    return;
+  }
+  customExamples.forEach((example) => {
+    const item = document.createElement("li");
+    item.className = "schedule-admin-item";
+
+    const info = document.createElement("div");
+    info.className = "schedule-admin-info";
+    const titleEl = document.createElement("span");
+    titleEl.className = "schedule-admin-title";
+    titleEl.textContent = example.name;
+    const metaEl = document.createElement("span");
+    metaEl.className = "schedule-admin-meta";
+    metaEl.textContent = [example.description, formatCustomBytes(example.size)].filter(Boolean).join(" · ");
+    info.append(titleEl, metaEl);
+
+    const actions = document.createElement("div");
+    actions.className = "schedule-admin-actions";
+    const link = document.createElement("a");
+    link.className = "scw-button scw-button-secondary";
+    link.href = `/api/custom/examples/${encodeURIComponent(example.name)}`;
+    link.setAttribute("download", example.name);
+    link.textContent = "Herunterladen";
+    actions.appendChild(link);
+
+    item.append(info, actions);
+    customExamplesListEl.appendChild(item);
+  });
+};
+
+const fetchCustomExamples = async () => {
+  if (!customExamplesListEl) return;
+  try {
+    const payload = await scalewayRequest("/api/custom/examples");
+    const raw = Array.isArray(payload) ? payload : (payload?.examples || payload?.files || []);
+    customExamples = (Array.isArray(raw) ? raw : [])
+      .map((item) => (typeof item === "string" ? { name: item } : item))
+      .filter((item) => item && item.name);
+    renderCustomExamplesList();
+  } catch (error) {
+    customExamples = [];
+    renderCustomExamplesList(`Beispieldateien konnten nicht geladen werden: ${error.message}`);
+  }
+};
+
+// Ausgewaehlte Datei streng als UTF-8 dekodieren und ins Textfeld uebernehmen;
+// gespeichert wird erst mit „Speichern“.
+const readCustomFileInput = async (kind, file) => {
+  const parts = customEditors[kind];
+  const label = customKindLabels[kind];
+  if (!file || !parts?.text) return;
+  if (file.size > customMaxBytes) {
+    setCustomStatus(`${label}: „${file.name}“ ist zu groß (${formatCustomBytes(file.size)}, erlaubt sind ${formatCustomBytes(customMaxBytes)}).`, true);
+    return;
+  }
+  try {
+    const buffer = await file.arrayBuffer();
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    parts.text.value = text;
+    customDirty[kind] = true;
+    setCustomStatus(`${label}: „${file.name}“ geladen — zum Übernehmen auf „Speichern“ klicken.`);
+  } catch (error) {
+    setCustomStatus(`${label}: „${file.name}“ ist kein gültiger UTF-8-Text.`, true);
+  }
+};
+
+const initCustomEditor = async () => {
+  if (!customSection) return;
+  customKinds.forEach((kind) => {
+    const parts = customEditors[kind];
+    if (parts.text) {
+      parts.text.addEventListener("input", () => {
+        customDirty[kind] = true;
+      });
+    }
+    if (parts.file) {
+      parts.file.addEventListener("change", (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        void readCustomFileInput(kind, file);
+      });
+    }
+    if (parts.save) parts.save.addEventListener("click", () => void saveCustomFile(kind));
+    if (parts.remove) parts.remove.addEventListener("click", () => void deleteCustomFile(kind));
+  });
+  if (customEnabledToggle) {
+    customEnabledToggle.addEventListener("change", () => void setCustomEnabled(customEnabledToggle.checked));
+  }
+  await fetchCustomState();
+  await fetchCustomExamples();
+};
+
 const updateOfflineMessage = () => {
   if (!offlineTitleEl || !offlineSubEl) return;
   if (!scheduleData.length) {
@@ -2103,6 +2504,7 @@ if (!adminMode) {
 } else {
   initScheduleEditor();
   initIngestPanel();
+  initCustomEditor();
 }
 if (debugEnabled) {
   if (statsSection) statsSection.classList.remove("hidden");

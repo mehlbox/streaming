@@ -166,6 +166,108 @@
       </div>
     </section>
 
+    <section class="satellites-section" id="custom-section">
+      <div class="container">
+        <h2 class="section-title">Eigenes Design</h2>
+        <div class="scw-card">
+          <p class="scw-meta">Eine eigene HTML-Seite ersetzt die öffentliche Startseite vollständig.
+            Player, Skripte, Statusanzeige und Programm werden über Platzhalter eingesetzt – die
+            Player-Logik selbst darf nicht nachgebaut werden.</p>
+
+          <div class="custom-toggle-row">
+            <label class="custom-switch">
+              <input type="checkbox" id="custom-enabled">
+              <span>Eigenes Design aktiv</span>
+            </label>
+            <a class="scw-button scw-button-secondary" href="/admin/custom/preview" target="_blank" rel="noopener noreferrer">Vorschau</a>
+          </div>
+          <p class="custom-hint">Sobald der Schalter aktiv ist und eine <code>custom.html</code>
+            vorliegt, sehen alle Besucher der Startseite das eigene Design statt der Standardseite.
+            Der Admin-Bereich bleibt in jedem Fall erreichbar.</p>
+
+          <p id="custom-warnings" class="scw-status scw-status-error hidden" role="status"></p>
+
+          <div class="custom-editors">
+            <div class="custom-editor">
+              <div class="custom-editor-head">
+                <h3 class="schedule-form-title">HTML – custom.html</h3>
+                <span id="custom-meta-html" class="custom-file-meta">wird geladen …</span>
+              </div>
+              <label class="schedule-field">
+                <span>Datei auswählen</span>
+                <input type="file" id="custom-file-html" accept=".html,.htm,text/html">
+              </label>
+              <label class="schedule-field">
+                <span>Inhalt bearbeiten</span>
+                <textarea id="custom-text-html" class="custom-textarea" rows="12" spellcheck="false" placeholder="{% raw %}&lt;!doctype html&gt; … mit {{STREAM_BODY_ATTRS}}, {{STREAM_PLAYER}} und {{STREAM_SCRIPTS}}{% endraw %}"></textarea>
+              </label>
+              <div class="scw-actions">
+                <button type="button" class="scw-button" data-custom-save="html">Speichern</button>
+                <button type="button" class="scw-inline-button" data-custom-delete="html">Löschen</button>
+              </div>
+            </div>
+
+            <div class="custom-editor">
+              <div class="custom-editor-head">
+                <h3 class="schedule-form-title">CSS – custom.css</h3>
+                <span id="custom-meta-css" class="custom-file-meta">wird geladen …</span>
+              </div>
+              <label class="schedule-field">
+                <span>Datei auswählen</span>
+                <input type="file" id="custom-file-css" accept=".css,text/css">
+              </label>
+              <label class="schedule-field">
+                <span>Inhalt bearbeiten</span>
+                <textarea id="custom-text-css" class="custom-textarea" rows="8" spellcheck="false" placeholder="/* Eigene Stile, werden als /custom/style.css ausgeliefert */"></textarea>
+              </label>
+              <div class="scw-actions">
+                <button type="button" class="scw-button" data-custom-save="css">Speichern</button>
+                <button type="button" class="scw-inline-button" data-custom-delete="css">Löschen</button>
+              </div>
+            </div>
+
+            <div class="custom-editor">
+              <div class="custom-editor-head">
+                <h3 class="schedule-form-title">JavaScript – custom.js</h3>
+                <span id="custom-meta-js" class="custom-file-meta">wird geladen …</span>
+              </div>
+              <label class="schedule-field">
+                <span>Datei auswählen</span>
+                <input type="file" id="custom-file-js" accept=".js,text/javascript,application/javascript">
+              </label>
+              <label class="schedule-field">
+                <span>Inhalt bearbeiten</span>
+                <textarea id="custom-text-js" class="custom-textarea" rows="8" spellcheck="false" placeholder="// Eigenes Skript, läuft nach app.js"></textarea>
+              </label>
+              <div class="scw-actions">
+                <button type="button" class="scw-button" data-custom-save="js">Speichern</button>
+                <button type="button" class="scw-inline-button" data-custom-delete="js">Löschen</button>
+              </div>
+            </div>
+          </div>
+
+          <details class="scw-catalog">
+            <summary class="scw-catalog-summary">Beispieldateien herunterladen</summary>
+            <div class="custom-examples">
+              <p class="scw-meta">Die Beispiele zeigen eine vollständige Startseite mit allen
+                Pflicht-Platzhaltern und dienen als Vorlage zum Weiterbauen. Wer damit startet, muss
+                die Player-Logik nicht kennen: Alles, was der Stream braucht, setzt der Server beim
+                Ausliefern ein. Am schnellsten geht es mit dem ZIP – entpacken, HTML anpassen,
+                hier wieder hochladen.</p>
+              <ul id="custom-examples-list" class="schedule-admin-list">
+                <li class="empty-state">Beispieldateien werden geladen …</li>
+              </ul>
+              <div class="scw-actions">
+                <a class="scw-button" href="/api/custom/examples.zip" download>Alle als ZIP</a>
+              </div>
+            </div>
+          </details>
+
+          <p id="custom-status" class="scw-status" role="status">Eigenes Design wird geladen …</p>
+        </div>
+      </div>
+    </section>
+
     <section class="satellites-section hidden" id="satellite-section">
       <div class="container">
         <h2 class="section-title">Server-Status</h2>
