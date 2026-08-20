@@ -167,3 +167,26 @@ Behavior:
 - The schedule is edited on the `/admin` page ("Programm" editor) and persisted as JSON at `/var/www/data/schedule-<SCHEDULE_NAME>.json` (default `schedule-default.json`), served from `/data/`. The viewer page fetches it and renders upcoming entries; the `/api/schedule` endpoints back the editor.
 - The offline-overlay messages are still defined in `flask/static/js/app.js` (`updateOfflineMessage`).
 - The stats graph reads `/stats?minutes=60` and draws a small canvas chart.
+
+## Betrieb hinter Traefik (X-Forwarded-Proto)
+
+Traefik terminiert TLS und spricht intern per `http` mit nginx. `$scheme` ist
+in nginx deshalb immer `http`. Früher setzte `nginx.conf` den Header stur auf
+`X-Forwarded-Proto $scheme` und überschrieb damit das korrekte `https` von
+Traefik – `request_external_base_url()` in `app.py` baute daraus `http://…`,
+sodass `og:url` und die Link-Vorschauen in Telegram oder WhatsApp auf die
+falsche URL zeigten.
+
+`nginx.conf` löst das jetzt über eine `map`: Ein eingehender
+`X-Forwarded-Proto` wird übernommen, und nur wenn gar keiner ankommt – also
+ohne Reverse-Proxy davor – gilt weiterhin `$scheme`. Ein direkt erreichbarer
+nginx verhält sich damit unverändert; es ist keine Anpassung an der `.env` oder
+an Traefik nötig.
+
+Übernommen wird der Wert allerdings nicht roh, sondern auf `http` bzw. `https`
+normalisiert. Ohne Proxy davor kann den Header nämlich jeder Client selbst
+setzen, und ein erfundenes `X-Forwarded-Proto: evil` landete sonst als
+`evil://…` in `og:url`. Alles, was weder mit `http` noch mit `https` beginnt,
+fällt deshalb auf `$scheme` zurück. Für echte Proxys ändert das nichts: Traefik
+schickt `https`, verkettete Proxys eine Liste wie `https, http`, aus der der
+erste Eintrag zählt.
