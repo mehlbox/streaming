@@ -1843,6 +1843,399 @@ const initCustomEditor = async () => {
   await fetchCustomExamples();
 };
 
+/* ============================================================================
+   ZUGANG PER LINK (Admin)
+
+   Schalter und Einladungslinks ueber /api/access. Laeuft wie "Eigenes Design"
+   ausschliesslich im Admin-Modus und nur, wenn die Sektion wirklich im DOM
+   steht — auf der oeffentlichen Seite bleiben alle Lookups null und der
+   Abschnitt macht nichts.
+   ============================================================================ */
+
+const accessSection = document.getElementById("access-section");
+const accessEnabledToggle = document.getElementById("access-enabled");
+const accessStatusEl = document.getElementById("access-status");
+const accessWarningEl = document.getElementById("access-warning");
+const accessEnvNoteEl = document.getElementById("access-env-note");
+const accessBodyEl = document.getElementById("access-body");
+const accessFormEl = document.getElementById("access-form");
+const accessCreateBtn = document.getElementById("access-create");
+const accessColumnCount = 7;
+
+// Letzter bekannter Stand der Liste — daraus erkennt das Anlegen, welcher
+// Eintrag neu dazugekommen ist.
+let accessEntries = [];
+let accessEnvActive = false;
+
+const setAccessStatus = (message, isError = false) => {
+  if (!accessStatusEl) return;
+  accessStatusEl.textContent = message;
+  accessStatusEl.classList.toggle("scw-status-error", !!isError);
+};
+
+// Die Antwort von /api/access wird tolerant gelesen: die Liste darf unter
+// "tokens" stehen oder direkt als Array kommen.
+const readAccessEntries = (payload) => {
+  const raw = Array.isArray(payload)
+    ? payload
+    : (payload?.tokens || payload?.access_tokens || payload?.links || []);
+  return (Array.isArray(raw) ? raw : []).filter((item) => item && typeof item === "object");
+};
+
+const accessEntryId = (entry) => String(entry?.id ?? "");
+
+const accessEntryLabel = (entry) => String(entry?.label || "").trim() || "Ohne Bezeichnung";
+
+// Die fertige Einladungs-URL liefert der Server mit. Fehlt sie, wird sie aus
+// dem Token und dem aktuellen Ursprung zusammengesetzt.
+const accessEntryUrl = (entry) => {
+  const url = entry?.url || entry?.invite_url || entry?.access_url || entry?.link || "";
+  if (url) return String(url);
+  const token = entry?.token ? String(entry.token) : "";
+  return token ? `${window.location.origin}/access/${encodeURIComponent(token)}` : "";
+};
+
+// expires_at = 0 bedeutet unbegrenzt. Der Server liefert "expired" bereits
+// fertig mit; ohne das Feld wird es aus dem Zeitstempel abgeleitet.
+const accessEntryExpired = (entry) => {
+  if (typeof entry?.expired === "boolean") return entry.expired;
+  const expires = Number(entry?.expires_at || 0);
+  return Number.isFinite(expires) && expires > 0 && expires * 1000 <= Date.now();
+};
+
+const accessEntryUsable = (entry) => {
+  if (typeof entry?.active === "boolean") return entry.active;
+  return !entry?.revoked && !accessEntryExpired(entry);
+};
+
+// Zeitstempel kommen als Unix-Sekunden; 0 bzw. leer heisst "gibt es nicht".
+const formatAccessTime = (value, fallback = "—") => {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) return fallback;
+  return formatCustomTimestamp(seconds) || fallback;
+};
+
+const accessEnvIsActive = (payload) => !!(payload?.env_tokens_active ?? payload?.env_tokens ?? false);
+
+// "enabled" ist der tatsaechliche Zustand (Einstellung ODER ACCESS_TOKENS),
+// "setting_enabled" nur der umschaltbare Teil davon — genau das gehoert an den
+// Schalter. Aeltere Antworten ohne das Feld fallen auf "enabled" zurueck.
+const accessSettingEnabled = (payload) => {
+  if (typeof payload?.setting_enabled === "boolean") return payload.setting_enabled;
+  return !!payload?.enabled;
+};
+
+const accessStateIsActive = (payload) => {
+  if (typeof payload?.active === "boolean") return payload.active;
+  return !!payload?.enabled || accessEnvIsActive(payload);
+};
+
+const accessStateMessage = (payload) => {
+  if (!accessStateIsActive(payload)) {
+    return "Zugangsschutz ist aus — die Startseite ist öffentlich erreichbar.";
+  }
+  const usable = readAccessEntries(payload).filter(accessEntryUsable).length;
+  const detail = usable === 1 ? "1 gültiger Link" : `${usable} gültige Links`;
+  if (!accessSettingEnabled(payload) && accessEnvIsActive(payload)) {
+    return `Zugangsschutz ist aktiv, weil ACCESS_TOKENS in der .env gesetzt ist (${detail} hier verwaltet).`;
+  }
+  return `Zugangsschutz ist aktiv — die Startseite ist nur über einen Einladungslink erreichbar (${detail}).`;
+};
+
+// Warnung, wenn gesperrt ist, aber niemand mehr hineinkommt.
+const renderAccessWarning = (payload) => {
+  if (!accessWarningEl) return;
+  const usable = readAccessEntries(payload).filter(accessEntryUsable).length;
+  const show = accessStateIsActive(payload) && !accessEnvIsActive(payload) && usable === 0;
+  accessWarningEl.textContent = show
+    ? "Achtung: Der Zugangsschutz ist aktiv, aber es gibt keinen gültigen Link. Außer angemeldeten Admins kommt derzeit niemand auf die Startseite."
+    : "";
+  accessWarningEl.classList.toggle("hidden", !show);
+};
+
+// Statische Token aus der .env sichtbar machen — sie lassen sich hier nicht
+// widerrufen.
+const renderAccessEnvNote = (payload) => {
+  if (!accessEnvNoteEl) return;
+  if (!accessEnvIsActive(payload)) {
+    accessEnvNoteEl.textContent = "";
+    accessEnvNoteEl.classList.add("hidden");
+    return;
+  }
+  const count = Number(payload?.env_token_count ?? payload?.env_tokens_count ?? 0);
+  const countText = Number.isFinite(count) && count > 0
+    ? (count === 1 ? "ein statischer Zugangscode" : `${count} statische Zugangscodes`)
+    : "statische Zugangscodes";
+  accessEnvNoteEl.textContent = `In der .env ist ACCESS_TOKENS gesetzt: ${countText} aus der Konfiguration gelten zusätzlich. Sie lassen sich hier nicht widerrufen, sondern nur in der .env ändern. Solange die Variable gesetzt ist, bleibt der Zugangsschutz aktiv – auch bei ausgeschaltetem Schalter.`;
+  accessEnvNoteEl.classList.remove("hidden");
+};
+
+const copyAccessLink = async (input) => {
+  if (!input) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(input.value);
+    } else {
+      input.focus();
+      input.select();
+      document.execCommand("copy");
+      input.setSelectionRange(0, 0);
+    }
+    setAccessStatus("Link in die Zwischenablage kopiert.");
+  } catch (error) {
+    setAccessStatus(`Kopieren fehlgeschlagen: ${error.message}`, true);
+  }
+};
+
+// Zeile ohne innerHTML aufbauen: Bezeichnungen und Links sind Nutzerdaten.
+const buildAccessRow = (entry) => {
+  const revoked = !!entry?.revoked;
+  const expired = accessEntryExpired(entry);
+  const label = accessEntryLabel(entry);
+  const row = document.createElement("tr");
+  if (revoked || expired) row.classList.add("access-row-inactive");
+
+  const labelCell = document.createElement("td");
+  const labelText = document.createElement("span");
+  labelText.className = "access-label";
+  labelText.textContent = label;
+  const badge = document.createElement("span");
+  badge.className = revoked
+    ? "sat-health sat-unhealthy"
+    : (expired ? "sat-health sat-degraded" : "sat-health sat-healthy");
+  badge.textContent = revoked ? "widerrufen" : (expired ? "abgelaufen" : "aktiv");
+  labelCell.append(labelText, badge);
+
+  const linkCell = document.createElement("td");
+  const url = accessEntryUrl(entry);
+  if (url) {
+    const linkRow = document.createElement("div");
+    linkRow.className = "ingest-row access-link-row";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.readOnly = true;
+    input.value = url;
+    // Das Feld ist schmaler als die URL — der volle Link steht im Tooltip.
+    input.title = url;
+    input.setAttribute("aria-label", `Einladungslink ${label}`);
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "scw-button scw-button-secondary";
+    copyBtn.textContent = "Kopieren";
+    copyBtn.addEventListener("click", () => void copyAccessLink(input));
+    linkRow.append(input, copyBtn);
+    linkCell.appendChild(linkRow);
+  } else {
+    linkCell.textContent = "—";
+  }
+
+  const createdCell = document.createElement("td");
+  createdCell.textContent = formatAccessTime(entry?.created_at);
+
+  const usesCell = document.createElement("td");
+  usesCell.textContent = String(Math.max(0, Number(entry?.use_count) || 0));
+
+  const lastUsedCell = document.createElement("td");
+  lastUsedCell.textContent = formatAccessTime(entry?.last_used_at, "nie");
+
+  const expiresCell = document.createElement("td");
+  expiresCell.textContent = formatAccessTime(entry?.expires_at, "unbegrenzt");
+
+  const actionCell = document.createElement("td");
+  if (revoked) {
+    const note = document.createElement("span");
+    note.className = "scw-external-label";
+    note.textContent = "widerrufen";
+    actionCell.appendChild(note);
+  } else {
+    const revokeBtn = document.createElement("button");
+    revokeBtn.type = "button";
+    revokeBtn.className = "scw-inline-button";
+    revokeBtn.textContent = "Widerrufen";
+    revokeBtn.addEventListener("click", () => void revokeAccessToken(entry));
+    actionCell.appendChild(revokeBtn);
+  }
+
+  row.append(labelCell, linkCell, createdCell, usesCell, lastUsedCell, expiresCell, actionCell);
+  return row;
+};
+
+const renderAccessTable = (emptyMessage = "Noch keine Links angelegt.") => {
+  if (!accessBodyEl) return;
+  accessBodyEl.innerHTML = "";
+  if (!accessEntries.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = accessColumnCount;
+    cell.className = "empty-state";
+    cell.textContent = emptyMessage;
+    row.appendChild(cell);
+    accessBodyEl.appendChild(row);
+    return;
+  }
+  accessEntries.forEach((entry) => accessBodyEl.appendChild(buildAccessRow(entry)));
+};
+
+const applyAccessState = (payload) => {
+  accessEntries = readAccessEntries(payload);
+  accessEnvActive = accessEnvIsActive(payload);
+  if (accessEnabledToggle) accessEnabledToggle.checked = accessSettingEnabled(payload);
+  renderAccessEnvNote(payload);
+  renderAccessWarning(payload);
+  renderAccessTable();
+};
+
+// Gibt den frisch geladenen Status zurueck, damit die Aufrufer ihre Meldung um
+// den tatsaechlichen Zustand ergaenzen koennen (null bei Fehler).
+const fetchAccessState = async ({ quiet = false } = {}) => {
+  if (!accessSection) return null;
+  if (!quiet) setAccessStatus("Zugang wird geladen …");
+  try {
+    const payload = await scalewayRequest("/api/access");
+    applyAccessState(payload);
+    if (!quiet) setAccessStatus(accessStateMessage(payload));
+    return payload;
+  } catch (error) {
+    accessEntries = [];
+    renderAccessTable("Links konnten nicht geladen werden.");
+    setAccessStatus(`Status konnte nicht geladen werden: ${error.message}`, true);
+    return null;
+  }
+};
+
+const accessHasUsableToken = () => accessEnvActive || accessEntries.some(accessEntryUsable);
+
+const setAccessEnabled = async (enabled) => {
+  // Einschalten ohne gueltigen Link sperrt alle Besucher aus — vorher nachfragen.
+  if (enabled && !accessHasUsableToken()) {
+    const proceed = window.confirm(
+      "Es gibt noch keinen gültigen Einladungslink. Wenn der Zugangsschutz jetzt eingeschaltet wird, sieht jeder Besucher nur die Sperrseite. Trotzdem einschalten?"
+    );
+    if (!proceed) {
+      if (accessEnabledToggle) accessEnabledToggle.checked = false;
+      setAccessStatus("Nicht eingeschaltet — bitte zuerst einen Link erstellen.");
+      return;
+    }
+  }
+  setAccessStatus(enabled ? "Zugangsschutz wird eingeschaltet …" : "Zugangsschutz wird ausgeschaltet …");
+  if (accessEnabledToggle) accessEnabledToggle.disabled = true;
+  try {
+    await scalewayRequest("/api/access/enabled", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled })
+    });
+    const payload = await fetchAccessState({ quiet: true });
+    if (payload) setAccessStatus(accessStateMessage(payload));
+    else setAccessStatus("Umgeschaltet, der aktuelle Zustand konnte aber nicht geladen werden.", true);
+  } catch (error) {
+    if (accessEnabledToggle) accessEnabledToggle.checked = !enabled;
+    setAccessStatus(`Umschalten fehlgeschlagen: ${error.message}`, true);
+  } finally {
+    if (accessEnabledToggle) accessEnabledToggle.disabled = false;
+  }
+};
+
+// datetime-local kommt ohne Zeitzone und wird als Ortszeit gelesen.
+// Rueckgabe: null = unbegrenzt, NaN = ungueltige Eingabe, sonst Unix-Sekunden.
+const parseAccessExpiry = (value) => {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return NaN;
+  return date.getTime() / 1000;
+};
+
+// Der Server darf den neuen Datensatz einzeln oder im vollen Status liefern.
+const readCreatedAccessEntry = (payload) => {
+  const direct = [payload?.created, payload?.entry, payload?.access_token, payload?.token]
+    .find((item) => item && typeof item === "object");
+  if (direct) return direct;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)
+      && !Array.isArray(payload.tokens) && (payload.id || payload.url)) {
+    return payload;
+  }
+  return null;
+};
+
+const createAccessToken = async (event) => {
+  event.preventDefault();
+  if (!accessFormEl) return;
+  const labelInput = accessFormEl.elements.label;
+  const expiresInput = accessFormEl.elements.expiresAt;
+  const label = String(labelInput?.value || "").trim();
+  if (!label) {
+    setAccessStatus("Bitte eine Bezeichnung angeben.", true);
+    labelInput?.focus();
+    return;
+  }
+  const expiresAt = parseAccessExpiry(expiresInput?.value);
+  if (Number.isNaN(expiresAt)) {
+    setAccessStatus("Das Ablaufdatum ist ungültig.", true);
+    return;
+  }
+  if (expiresAt !== null && expiresAt * 1000 <= Date.now()) {
+    setAccessStatus("Das Ablaufdatum liegt in der Vergangenheit.", true);
+    return;
+  }
+  const knownIds = new Set(accessEntries.map(accessEntryId));
+  setAccessStatus("Link wird erstellt …");
+  if (accessCreateBtn) accessCreateBtn.disabled = true;
+  try {
+    const payload = await scalewayRequest("/api/access/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label, expires_at: expiresAt })
+    });
+    const direct = readCreatedAccessEntry(payload);
+    await fetchAccessState({ quiet: true });
+    const created = direct || accessEntries.find((entry) => !knownIds.has(accessEntryId(entry))) || null;
+    accessFormEl.reset();
+    const url = created ? accessEntryUrl(created) : "";
+    setAccessStatus(url
+      ? `Link „${label}“ erstellt: ${url}`
+      : `Link „${label}“ erstellt — die Einladungs-URL steht in der Tabelle.`);
+  } catch (error) {
+    setAccessStatus(`Link konnte nicht erstellt werden: ${error.message}`, true);
+  } finally {
+    if (accessCreateBtn) accessCreateBtn.disabled = false;
+  }
+};
+
+const revokeAccessToken = async (entry) => {
+  const id = accessEntryId(entry);
+  const label = accessEntryLabel(entry);
+  if (!id) {
+    setAccessStatus("Dieser Link hat keine Kennung und kann nicht widerrufen werden.", true);
+    return;
+  }
+  const confirmed = window.confirm(
+    `Link „${label}“ wirklich widerrufen? Er schaltet danach niemanden mehr frei — auch wer ihn bereits geöffnet hat, ist beim nächsten Seitenaufruf wieder gesperrt.`
+  );
+  if (!confirmed) return;
+  setAccessStatus(`Link „${label}“ wird widerrufen …`);
+  try {
+    await scalewayRequest(`/api/access/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const removed = `Link „${label}“ widerrufen.`;
+    const payload = await fetchAccessState({ quiet: true });
+    if (payload) setAccessStatus(`${removed} ${accessStateMessage(payload)}`);
+    else setAccessStatus(`${removed} Der aktuelle Zustand konnte nicht geladen werden.`, true);
+  } catch (error) {
+    setAccessStatus(`Widerrufen fehlgeschlagen: ${error.message}`, true);
+  }
+};
+
+const initAccessSection = async () => {
+  if (!accessSection) return;
+  if (accessEnabledToggle) {
+    accessEnabledToggle.addEventListener("change", () => void setAccessEnabled(accessEnabledToggle.checked));
+  }
+  if (accessFormEl) {
+    accessFormEl.addEventListener("submit", (event) => void createAccessToken(event));
+  }
+  await fetchAccessState();
+};
+
 const updateOfflineMessage = () => {
   if (!offlineTitleEl || !offlineSubEl) return;
   if (!scheduleData.length) {
@@ -2505,6 +2898,7 @@ if (!adminMode) {
   initScheduleEditor();
   initIngestPanel();
   initCustomEditor();
+  initAccessSection();
 }
 if (debugEnabled) {
   if (statsSection) statsSection.classList.remove("hidden");

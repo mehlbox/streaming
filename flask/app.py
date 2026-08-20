@@ -1,5 +1,7 @@
 import ipaddress
 import base64
+import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -16,10 +18,13 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from html import escape as escape_html
 from pathlib import Path
 from threading import Lock, Thread
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import urlopen
 
 from flask import Flask, Response, abort, jsonify, make_response, redirect, render_template, request, session, url_for
+# itsdangerous ist eine harte Abhaengigkeit von Flask und damit ohne neue
+# Anforderung in requirements.txt verfuegbar.
+from itsdangerous import BadData, URLSafeTimedSerializer
 from scaleway import ScalewayAPIError, ScalewayConfig, ScalewayManager
 try:
     import dns.exception
@@ -77,6 +82,30 @@ HLS_VIEWER_COOKIE = "stream_viewer"
 HLS_INTERNAL_VIEWER_PREFIX = "__internal__:"
 HLS_STATUS_PROBE_VIEWER_ID = f"{HLS_INTERNAL_VIEWER_PREFIX}status-probe"
 HLS_VIEWER_COOKIE_DOMAIN = os.getenv("HLS_VIEWER_COOKIE_DOMAIN", "").strip().lstrip(".")
+# ---------------------------------------------------------------------------
+# Zugangsschutz per geheimem Link
+#
+# Im Auslieferungszustand AUS: ohne ACCESS_TOKENS und ohne die Einstellung
+# access_control_enabled verhaelt sich jede Seite exakt wie bisher.
+# ACCESS_TOKENS ist eine kommaseparierte Liste statischer Token aus der .env.
+# Diese Token gelten zusaetzlich zu den in der Datenbank verwalteten und lassen
+# sich bewusst NICHT ueber die Oberflaeche widerrufen (Konfiguration als Code).
+# ---------------------------------------------------------------------------
+ACCESS_TOKENS = tuple(
+    entry.strip() for entry in os.getenv("ACCESS_TOKENS", "").split(",") if entry.strip()
+)
+ACCESS_COOKIE_NAME = "stream_access"
+# Eigener Salt: das Zugangs-Cookie ist damit von der Flask-Session getrennt,
+# obwohl beide denselben SECRET_KEY nutzen.
+ACCESS_COOKIE_SALT = "stream-access-cookie"
+ACCESS_COOKIE_MAX_AGE = 60 * 60 * 24 * 30
+ACCESS_SETTING_KEY = "access_control_enabled"
+# Kennzeichnet im Cookie einen Zugang ueber ACCESS_TOKENS (dazu gibt es keine
+# Datenbankzeile). Der Token selbst landet nie im Cookie.
+ACCESS_ENV_SOURCE = "env"
+ACCESS_DB_SOURCE = "db"
+ACCESS_TOKEN_BYTES = 24
+ACCESS_LABEL_MAX_LEN = 120
 AUDIO_STREAM_NAME = os.getenv("AUDIO_STREAM_NAME", "").strip()
 AUDIO_HLS_URL = os.getenv("AUDIO_HLS_URL", "").strip()
 AUDIO_ONLY = parse_bool(os.getenv("AUDIO_ONLY", ""))
@@ -355,6 +384,31 @@ def init_db() -> None:
                 "ON satellites(last_heartbeat)"
             )
             scaleway.ensure_db(conn)
+            # Zugangs-Token gehoeren in die Datenbank und NICHT nach data/ --
+            # data/ wird von nginx oeffentlich unter /data/ ausgeliefert.
+            # 'expires_at = 0' bedeutet unbegrenzt gueltig.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS access_tokens (
+                    id TEXT PRIMARY KEY,
+                    token TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL DEFAULT 0,
+                    last_used_at REAL NOT NULL DEFAULT 0,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
             satellite_columns = {
                 str(row["name"])
                 for row in conn.execute("PRAGMA table_info(satellites)").fetchall()
@@ -457,8 +511,580 @@ def render_admin_login(login_error: str, status_code: int = 200):
     return render_template("admin_login.html", **context), status_code
 
 
+# ---------------------------------------------------------------------------
+# Zugangsschutz per geheimem Link
+#
+# Der Schutz betrifft ausschliesslich '/' (Standard- UND Custom-Startseite).
+# /status und /audio-status bleiben oeffentlich -- daran haengen der
+# Docker-Healthcheck, die Satelliten und das Monitoring, und sie verraten nur
+# live ja/nein und Zuschauerzahlen. /admin, die Satelliten- und
+# Scaleway-Endpunkte haben ihre eigene Authentifizierung.
+#
+# Der eigentliche Schutz der Segmente ist das Zurueckhalten des
+# Zuschauer-Cookies: nginx liefert /hls/ nur mit gesetztem stream_viewer aus.
+# Die Sperrseite ruft apply_viewer_cookie() daher bewusst nicht auf.
+# ---------------------------------------------------------------------------
+
+access_setting_lock = Lock()
+# Zuletzt erfolgreich gelesener Stand der Einstellung. Dient als Rueckfallebene,
+# wenn die Datenbank fehlt oder sich nicht lesen laesst -- sonst wuerde ein
+# solcher Aussetzer eine geschuetzte Seite oeffnen (siehe
+# access_setting_enabled()).
+access_setting_last_known = False
+# Kurzzeit-Cache der Einstellung: (Zeitpunkt aus time.monotonic(), Wert).
+# '/' fragt sie bei JEDEM Aufruf ab; ohne Cache waere das pro Zuschauer ein
+# blockierender sqlite3-Zugriff auf dem heissesten Pfad -- und bei
+# Sendungsbeginn treffen alle Zuschauer gleichzeitig ein. Ein Zeitpunkt von 0.0
+# heisst "noch nie gefuellt" (time.monotonic() startet je nach System nahe
+# null, deshalb wird der Marker explizit geprueft und nicht nur das Alter).
+access_setting_cache: tuple[float, bool] = (0.0, False)
+# Datenbankdatei, aus der der zwischengespeicherte Wert stammt. STATE_DB ist im
+# Betrieb konstant, der Vergleich also praktisch immer wahr; zeigt der Pfad
+# woanders hin, gehoert der Eintrag zu einer anderen Datenbank und wird
+# verworfen.
+access_setting_cache_db = ""
+
+
+def read_app_setting(key: str, default: str | None = "") -> str | None:
+    """Liest einen Wert aus app_settings. Fehlt die Zeile, kommt 'default'
+    zurueck -- mit default=None laesst sich "Zeile fehlt" von einem
+    gespeicherten Leerstring unterscheiden."""
+    init_db()
+    with connect_db() as conn:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (key,),
+        ).fetchone()
+    return str(row["value"]) if row is not None else default
+
+
+def invalidate_access_setting_cache() -> None:
+    """Verwirft den Kurzzeit-Cache der Einstellung im EIGENEN Prozess, damit
+    eine gerade geschriebene Aenderung hier sofort sichtbar ist."""
+    global access_setting_cache, access_setting_cache_db
+    with access_setting_lock:
+        access_setting_cache = (0.0, False)
+        access_setting_cache_db = ""
+
+
+def write_app_setting(key: str, value: str) -> None:
+    """Schreibt einen Wert nach app_settings (Upsert)."""
+    init_db()
+    with connect_db() as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO app_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+    if key == ACCESS_SETTING_KEY:
+        # Umschalten ueber POST /api/access/enabled laeuft hier durch: der
+        # eigene Prozess soll den neuen Stand sofort sehen, nicht erst nach
+        # Ablauf des Caches.
+        invalidate_access_setting_cache()
+
+
+def access_setting_enabled() -> bool:
+    """Nur der Schalter aus der Datenbank, ohne ACCESS_TOKENS.
+
+    Abwaegung bei Stoerungen -- bewusst so und nicht anders: Fehlt die
+    Datenbankdatei, laesst sie sich nicht lesen oder fehlt die Zeile mit der
+    Einstellung, dann gilt der zuletzt erfolgreich gelesene Stand. Eine
+    laufende, geschuetzte Instanz bleibt damit geschuetzt, wenn die Datei im
+    Betrieb verschwindet (Wartung, falsch gemountetes Volume) oder wenn der
+    Healthcheck ueber /status eine LEERE state.db neu anlegt. Frueher stand hier
+    ein hartes False -- der Schutz schaltete sich dann lautlos ab, '/' lieferte
+    wieder 200 samt Zuschauer-Cookie und damit auch /hls/.
+
+    Wurde dagegen NOCH NIE erfolgreich gelesen, bleibt es bei False, der Schutz
+    also aus. Das ist Absicht: fail-closed wuerde die unkonfigurierten Instanzen
+    bei einem Datenbank-Schluckauf aussperren und die Rueckwaertskompatibilitaet
+    brechen. Wer den Schutz unabhaengig von der Datenbank braucht, setzt
+    ACCESS_TOKENS in der .env -- der Weg fasst state.db nie an.
+
+    Regulaeres Ausschalten schreibt eine '0' und ist davon unberuehrt: nur die
+    voellig fehlende Zeile zaehlt als "keine Aussage"."""
+    global access_setting_last_known, access_setting_cache, access_setting_cache_db
+    now = time.monotonic()
+    with access_setting_lock:
+        cached_at, cached_value = access_setting_cache
+        if (
+            cached_at > 0.0
+            and access_setting_cache_db == STATE_DB
+            and now - cached_at < STATE_CACHE_SECONDS
+        ):
+            return cached_value
+    if not Path(STATE_DB).exists():
+        # '/' darf im Auslieferungszustand keine Datenbank anlegen, deshalb hier
+        # kein init_db(). Das Ergebnis wird NICHT zwischengespeichert: sobald die
+        # Datei wieder da ist, soll der echte Stand ohne Verzoegerung greifen.
+        with access_setting_lock:
+            return access_setting_last_known
+    try:
+        stored = read_app_setting(ACCESS_SETTING_KEY, None)
+    except sqlite3.Error as exc:
+        app.logger.warning("Access control setting could not be read: %s", exc)
+        with access_setting_lock:
+            return access_setting_last_known
+    with access_setting_lock:
+        if stored is None:
+            # Zeile fehlt ganz: entweder nie etwas eingestellt (dann ist der
+            # zuletzt bekannte Stand False und alles bleibt wie bisher) oder die
+            # Datenbank wurde frisch angelegt und die Einstellung ist weg. Der
+            # Wert wird trotzdem zwischengespeichert -- auf den drei
+            # unkonfigurierten Instanzen ist das der Normalfall auf '/'.
+            enabled = access_setting_last_known
+        else:
+            enabled = stored == "1"
+            access_setting_last_known = enabled
+        access_setting_cache = (time.monotonic(), enabled)
+        access_setting_cache_db = STATE_DB
+    return enabled
+
+
+def access_control_enabled() -> bool:
+    """Der Schutz ist aktiv, sobald ACCESS_TOKENS gesetzt ist ODER die
+    Einstellung access_control_enabled auf '1' steht. Die Einstellung wird nur
+    kurz zwischengespeichert (STATE_CACHE_SECONDS), weil gunicorn mit mehreren
+    Arbeitsprozessen laeuft: der umschaltende Prozess ist sofort aktuell, die
+    uebrigen ziehen spaetestens nach dieser Zeitspanne nach. Diese Verzoegerung
+    beim Umschalten ist bewusst in Kauf genommen -- sonst laege auf jedem
+    Aufruf von '/' ein blockierender Datenbankzugriff."""
+    if ACCESS_TOKENS:
+        return True
+    return access_setting_enabled()
+
+
+def access_serializer() -> URLSafeTimedSerializer:
+    """Signierer des Zugangs-Cookies. Wird pro Aufruf erzeugt, damit ein
+    geaenderter SECRET_KEY sofort greift (und Tests ihn patchen koennen)."""
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt=ACCESS_COOKIE_SALT)
+
+
+def apply_access_cookie(response, token_id: str, source: str):
+    """Setzt das signierte Zugangs-Cookie. Es enthaelt nur die Kennung des
+    Tokens, nie den Token selbst -- so wirkt ein Widerruf sofort.
+    Bewusst OHNE domain: anders als das Zuschauer-Cookie wird es nur hier
+    geprueft und darf nicht an die Satelliten-Subdomains wandern."""
+    response.set_cookie(
+        ACCESS_COOKIE_NAME,
+        access_serializer().dumps({"tid": token_id, "src": source}),
+        max_age=ACCESS_COOKIE_MAX_AGE,
+        httponly=True,
+        secure=not APP_DEBUG,
+        samesite="Lax",
+        path="/",
+    )
+    return response
+
+
+def access_cookie_payload() -> dict | None:
+    """Liest das Zugangs-Cookie. Fehlend, manipuliert oder zu alt -> None."""
+    raw = request.cookies.get(ACCESS_COOKIE_NAME, "").strip()
+    if not raw:
+        return None
+    try:
+        data = access_serializer().loads(raw, max_age=ACCESS_COOKIE_MAX_AGE)
+    except BadData:
+        # BadData ist die Basisklasse aller itsdangerous-Fehler (falsche
+        # Signatur, abgelaufener Zeitstempel, kaputter Payload).
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def tokens_equal(supplied: str, candidate: str) -> bool:
+    """Zeitkonstanter Vergleich ueber Bytes -- compare_digest wirft bei
+    Text mit Nicht-ASCII-Zeichen sonst einen TypeError."""
+    return secrets.compare_digest(supplied.encode("utf-8"), candidate.encode("utf-8"))
+
+
+def env_token_fingerprint(token: str) -> str:
+    """Kennung eines Tokens aus ACCESS_TOKENS fuer das Cookie. Zu diesen Token
+    gibt es keine Datenbankzeile, deshalb ein HMAC mit dem SECRET_KEY: der
+    Token selbst landet nie im Cookie, und nach einer Rotation der .env gelten
+    die damit ausgestellten Cookies nicht mehr."""
+    digest = hmac.new(
+        str(app.config["SECRET_KEY"]).encode("utf-8"),
+        token.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{ACCESS_ENV_SOURCE}:{digest[:32]}"
+
+
+def access_token_row_active(row, now: float) -> bool:
+    """Widerrufene und abgelaufene Token gelten nicht. expires_at 0 = unbegrenzt."""
+    if int(row["revoked"] or 0):
+        return False
+    expires_at = float(row["expires_at"] or 0)
+    return not (expires_at > 0 and expires_at <= now)
+
+
+def has_valid_access_cookie() -> bool:
+    """Prueft das Zugangs-Cookie gegen den aktuellen Stand der Token."""
+    payload = access_cookie_payload()
+    if payload is None:
+        return False
+    source = str(payload.get("src") or "")
+    token_id = str(payload.get("tid") or "")
+    if source == ACCESS_ENV_SOURCE:
+        # Wird der Token aus der .env entfernt oder ausgetauscht, verfaellt
+        # auch das damit ausgestellte Cookie.
+        matches = [
+            tokens_equal(token_id, env_token_fingerprint(candidate))
+            for candidate in ACCESS_TOKENS
+        ]
+        return any(matches)
+    if source != ACCESS_DB_SOURCE or not token_id:
+        return False
+    if not Path(STATE_DB).exists():
+        return False
+    try:
+        init_db()
+        with connect_db() as conn:
+            row = conn.execute(
+                "SELECT expires_at, revoked FROM access_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        app.logger.warning("Access cookie could not be verified: %s", exc)
+        return False
+    if row is None:
+        return False
+    return access_token_row_active(row, time.time())
+
+
+def read_access_token_rows() -> list:
+    """Alle Token aus der Datenbank. Fehlt die Datenbank, gibt es keine."""
+    if not Path(STATE_DB).exists():
+        return []
+    try:
+        init_db()
+        with connect_db() as conn:
+            return conn.execute(
+                "SELECT id, token, expires_at, revoked FROM access_tokens"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        app.logger.warning("Access tokens could not be read: %s", exc)
+        return []
+
+
+def touch_access_token(token_id: str, now: float) -> None:
+    """Schreibt Nutzungszeitpunkt und Zaehler fort. Ein Fehler dabei darf die
+    Freischaltung nicht verhindern."""
+    try:
+        init_db()
+        with connect_db() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE access_tokens SET last_used_at = ?, use_count = use_count + 1 "
+                    "WHERE id = ?",
+                    (now, token_id),
+                )
+    except sqlite3.Error as exc:
+        app.logger.warning("Access token usage could not be recorded: %s", exc)
+
+
+def consume_access_token(raw_token: str) -> tuple[str, str, str]:
+    """Loest einen Zugangscode ein.
+
+    Rueckgabe: (Kennung, Quelle, Fehlertext). Bei Erfolg ist der Fehlertext
+    leer, sonst sind Kennung und Quelle leer. Es werden IMMER alle Kandidaten
+    verglichen -- kein frueher Rueckspruch, der ueber die Laufzeit verriete,
+    wie weit der Vergleich gekommen ist."""
+    supplied = (raw_token or "").strip()
+    invalid_message = "Der Zugangscode ist ungültig."
+    if not supplied:
+        return "", "", invalid_message
+    matched_id = ""
+    matched_source = ""
+    seen_revoked = False
+    seen_expired = False
+    for candidate in ACCESS_TOKENS:
+        if tokens_equal(supplied, candidate):
+            matched_id = env_token_fingerprint(candidate)
+            matched_source = ACCESS_ENV_SOURCE
+    now = time.time()
+    for row in read_access_token_rows():
+        if not tokens_equal(supplied, str(row["token"])):
+            continue
+        if int(row["revoked"] or 0):
+            seen_revoked = True
+            continue
+        expires_at = float(row["expires_at"] or 0)
+        if expires_at > 0 and expires_at <= now:
+            seen_expired = True
+            continue
+        matched_id = str(row["id"])
+        matched_source = ACCESS_DB_SOURCE
+    if not matched_source:
+        if seen_revoked:
+            return "", "", "Dieser Zugangslink wurde widerrufen."
+        if seen_expired:
+            return "", "", "Dieser Zugangslink ist abgelaufen."
+        return "", "", invalid_message
+    if matched_source == ACCESS_DB_SOURCE:
+        touch_access_token(matched_id, now)
+    return matched_id, matched_source, ""
+
+
+def render_locked_page(access_error: str = "", status_code: int = 403):
+    """Sperrseite mit deutscher Meldung. Ruft bewusst NICHT
+    apply_viewer_cookie() auf -- ohne stream_viewer-Cookie gibt nginx die
+    HLS-Segmente nicht heraus."""
+    context = render_page_context(False)
+    context["access_error"] = access_error
+    context["access_form_action"] = url_for("access_submit")
+    response = make_response(render_template("locked.html", **context), status_code)
+    # Die Sperrseite darf nie aus einem Cache beantwortet werden -- sonst haengt
+    # der Besucher nach der Freischaltung weiter darauf fest.
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def access_grant_response(raw_token: str):
+    """Prueft einen Zugangscode und schaltet bei Erfolg frei."""
+    if not access_control_enabled():
+        # Ist der Schutz aus, gibt es nichts freizuschalten. Ein alter
+        # Einladungslink auf einer wieder oeffentlichen Seite darf keine
+        # Sperrseite zeigen -- '/access/<token>', POST /access und '?access='
+        # verhalten sich damit einheitlich wie GET /access.
+        return redirect(url_for("index"))
+    token_id, source, error = consume_access_token(raw_token)
+    if not source:
+        return render_locked_page(error)
+    # 302 auf '/': der Token darf nicht in der Adresszeile stehen bleiben,
+    # sonst leakt er ueber Referer, Screenshots und Verlauf.
+    response = redirect(url_for("index"))
+    return apply_access_cookie(response, token_id, source)
+
+
+@app.get("/access/<token>")
+def access_redeem(token):
+    """Freischaltung ueber den geheimen Link."""
+    return access_grant_response(token)
+
+
+@app.get("/access")
+def access_page():
+    """Landeseite des Eingabeformulars. Wer ohnehin schon hineindarf -- oder
+    wo gar kein Schutz aktiv ist -- landet direkt auf der Startseite."""
+    if not access_control_enabled():
+        return redirect(url_for("index"))
+    if admin_authenticated() or has_valid_access_cookie():
+        return redirect(url_for("index"))
+    return render_locked_page("")
+
+
+@app.post("/access")
+def access_submit():
+    """Freischaltung ueber das Eingabefeld der Sperrseite."""
+    return access_grant_response(request.form.get("token", ""))
+
+
+def access_invite_url(token: str) -> str:
+    """Fertige Einladungs-URL zu einem Token."""
+    return f"{request_external_base_url()}/access/{quote(token, safe='')}"
+
+
+def access_token_record(row, now: float) -> dict[str, object]:
+    """Ein Token fuer die Admin-Oberflaeche, inklusive Einladungs-URL."""
+    token = str(row["token"])
+    expires_at = float(row["expires_at"] or 0)
+    revoked = bool(int(row["revoked"] or 0))
+    expired = bool(expires_at > 0 and expires_at <= now)
+    return {
+        "id": str(row["id"]),
+        "token": token,
+        "label": str(row["label"] or ""),
+        "created_at": float(row["created_at"] or 0),
+        "expires_at": expires_at,
+        "last_used_at": float(row["last_used_at"] or 0),
+        "use_count": int(row["use_count"] or 0),
+        "revoked": revoked,
+        "expired": expired,
+        "active": not revoked and not expired,
+        "url": access_invite_url(token),
+    }
+
+
+def list_access_tokens() -> list[dict[str, object]]:
+    """Alle Token, neueste zuerst."""
+    init_db()
+    with connect_db() as conn:
+        rows = conn.execute(
+            "SELECT id, token, label, created_at, expires_at, last_used_at, use_count, revoked "
+            "FROM access_tokens ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+    now = time.time()
+    return [access_token_record(row, now) for row in rows]
+
+
+def access_state_payload() -> dict[str, object]:
+    """Vollstaendiger Status fuer die Admin-Oberflaeche. Auch die schreibenden
+    Endpunkte geben ihn zurueck, damit das UI keinen zweiten Aufruf braucht.
+    'enabled' ist der tatsaechliche Zustand (Einstellung ODER ACCESS_TOKENS),
+    'setting_enabled' nur der umschaltbare Teil davon."""
+    setting_enabled = access_setting_enabled()
+    return {
+        "enabled": setting_enabled or bool(ACCESS_TOKENS),
+        "setting_enabled": setting_enabled,
+        "env_tokens_active": bool(ACCESS_TOKENS),
+        "env_token_count": len(ACCESS_TOKENS),
+        "tokens": list_access_tokens(),
+    }
+
+
+def parse_access_expiry(value) -> float:
+    """Liest 'expires_at' als Unix-Zeit in Sekunden. null, leer oder 0 sowie
+    negative Werte bedeuten unbegrenzt gueltig."""
+    message = 'Das Feld "expires_at" muss eine Unix-Zeit in Sekunden sein.'
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        abort(400, message)
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            number = float(text)
+        except ValueError:
+            abort(400, message)
+    else:
+        abort(400, message)
+    # NaN und Unendlich abweisen: beides ist kein gueltiges JSON und wuerde
+    # spaeter jede Ablaufpruefung verwirren.
+    if number != number or number in (float("inf"), float("-inf")):
+        abort(400, message)
+    return number if number > 0 else 0.0
+
+
+def access_api_response(payload: dict[str, object]):
+    """Antwort der Admin-Endpunkte. Immer 'no-store': die Nutzlast enthaelt die
+    Zugangscodes im Klartext, die haben in keinem Cache etwas verloren."""
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/access")
+def access_status():
+    require_admin()
+    return access_api_response(access_state_payload())
+
+
+@app.post("/api/access/enabled")
+def access_set_enabled():
+    require_admin()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or "enabled" not in payload:
+        abort(400, 'Es wird ein JSON-Objekt mit dem Feld "enabled" erwartet.')
+    value = payload.get("enabled")
+    if isinstance(value, bool):
+        enabled = value
+    elif isinstance(value, int):
+        enabled = bool(value)
+    elif isinstance(value, str):
+        enabled = parse_bool(value)
+    else:
+        abort(400, 'Das Feld "enabled" muss ein Wahrheitswert sein.')
+    # write_app_setting() verwirft dabei den Cache dieses Prozesses; die
+    # uebrigen gunicorn-Arbeitsprozesse ziehen innerhalb von
+    # STATE_CACHE_SECONDS nach.
+    write_app_setting(ACCESS_SETTING_KEY, "1" if enabled else "0")
+    return access_api_response(access_state_payload())
+
+
+@app.post("/api/access/tokens")
+def access_create_token():
+    require_admin()
+    # Nur echtes JSON annehmen: ein einfaches Formular von einer fremden Seite
+    # kann diesen Content-Type nicht setzen und laeuft damit ins Leere, statt
+    # unbemerkt einen Zugangslink anzulegen (wie POST /api/access/enabled).
+    if not request.is_json:
+        abort(400, "Es wird ein JSON-Objekt erwartet.")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        abort(400, "Es wird ein JSON-Objekt erwartet.")
+    label_value = payload.get("label", "")
+    if label_value is None:
+        label_value = ""
+    if not isinstance(label_value, str):
+        abort(400, 'Das Feld "label" muss Text sein.')
+    label = shorten(label_value, ACCESS_LABEL_MAX_LEN)
+    expires_at = parse_access_expiry(payload.get("expires_at"))
+    init_db()
+    now = time.time()
+    token_id = ""
+    for _ in range(5):
+        candidate_id = str(uuid.uuid4())
+        candidate_token = secrets.token_urlsafe(ACCESS_TOKEN_BYTES)
+        try:
+            with connect_db() as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO access_tokens(
+                            id, token, label, created_at, expires_at,
+                            last_used_at, use_count, revoked
+                        ) VALUES(?, ?, ?, ?, ?, 0, 0, 0)
+                        """,
+                        (candidate_id, candidate_token, label, now, expires_at),
+                    )
+        except sqlite3.IntegrityError:
+            # Praktisch unmoeglich (UNIQUE auf token) -- trotzdem neu wuerfeln,
+            # statt dem Admin einen Fehler zu zeigen.
+            continue
+        token_id = candidate_id
+        break
+    if not token_id:
+        abort(500, "Der Zugangslink konnte nicht angelegt werden.")
+    state = access_state_payload()
+    tokens = state["tokens"]
+    state["created"] = next(
+        (entry for entry in tokens if entry["id"] == token_id),
+        None,
+    )
+    return access_api_response(state)
+
+
+@app.delete("/api/access/tokens/<token_id>")
+def access_revoke_token(token_id):
+    require_admin()
+    init_db()
+    with connect_db() as conn:
+        with conn:
+            cur = conn.execute(
+                "UPDATE access_tokens SET revoked = 1 WHERE id = ?",
+                (token_id,),
+            )
+    if cur.rowcount == 0:
+        abort(404, "Unbekannter Zugangslink.")
+    state = access_state_payload()
+    state["revoked"] = token_id
+    return access_api_response(state)
+
+
 @app.get("/")
 def index():
+    # Der Zugangsschutz greift VOR der Custom-Startseite: sonst wuerde
+    # render_custom_page() die Seite samt Zuschauer-Cookie ausliefern, bevor
+    # die Sperre wirkt. Ist der Schutz aus, wird hier nichts weiter geprueft --
+    # die Seite verhaelt sich dann exakt wie bisher. Ohne vorhandene state.db
+    # wird auch keine angelegt, und dank des Caches in access_setting_enabled()
+    # kostet die Abfrage nicht jeden Aufruf einen Datenbankzugriff.
+    if access_control_enabled():
+        # Zuerst pruefen, wer ohnehin schon hineindarf: ein '?access=' aus dem
+        # Verlauf oder aus einem alten Link darf einen berechtigten Gast oder
+        # den angemeldeten Admin nicht mitten in der Uebertragung aussperren.
+        already_allowed = admin_authenticated() or has_valid_access_cookie()
+        supplied_token = request.args.get("access", "").strip()
+        if supplied_token and not already_allowed:
+            return access_grant_response(supplied_token)
+        if not already_allowed:
+            return render_locked_page("")
     # Die Custom-Startseite ersetzt index.html nur, wenn sie aktiviert und
     # lesbar ist. Jeder Fehler faellt still auf die Standardseite zurueck --
     # eine kaputte Custom-Datei darf die Startseite nie unbrauchbar machen.
@@ -1261,7 +1887,12 @@ def custom_preview():
 
 def custom_public_asset_response(kind: str, content_type: str):
     """Liefert custom.css/custom.js oeffentlich aus. Fehlt die Datei, wird ein
-    leerer Body mit 200 zurueckgegeben, damit die Seite keine 404-Fehler wirft."""
+    leerer Body mit 200 zurueckgegeben, damit die Seite keine 404-Fehler wirft.
+    Bei aktivem Zugangsschutz gelten dieselben Regeln wie fuer '/': nginx sperrt
+    den Direktabruf unter /data/custom/, also darf Flask dieselben Bytes hier
+    nicht an Unbefugte durchreichen."""
+    if access_control_enabled() and not (admin_authenticated() or has_valid_access_cookie()):
+        abort(403, "Diese Übertragung ist privat.")
     try:
         body = read_custom_asset_text(kind)
     except (OSError, UnicodeDecodeError):

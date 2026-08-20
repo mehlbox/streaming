@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -12,6 +13,7 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-that-is-long-enough-for-fla
 
 import app as streaming_app
 import scaleway as scaleway_module
+from itsdangerous import TimestampSigner, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 
@@ -2013,6 +2015,1244 @@ class CustomActiveFlagTests(CustomPageTestBase):
         self.assertTrue(payload["enabled"])
         self.assertFalse(payload["active"])
         self.assertIn(self.INDEX_MARKER, self.client.get("/").get_data(as_text=True))
+
+
+# ---------------------------------------------------------------------------
+# Zugangsschutz per geheimem Link
+# ---------------------------------------------------------------------------
+
+
+class AccessControlTestBase(CustomPageTestBase):
+    """Gemeinsame Basis fuer die Tests des Zugangsschutzes.
+
+    Erbt Temp-Verzeichnis, Test-Client, patch_app() und login_admin() von
+    CustomPageTestBase und haengt eine eigene, leere Zustandsdatenbank daran --
+    die echte STATE_DB darf ein Test nie anfassen. Die Datenbankdatei wird
+    bewusst NICHT vorab angelegt: im Auslieferungszustand darf '/' ueberhaupt
+    keine Datenbank erzeugen."""
+
+    # Marker der Sperrseite (templates/locked.html). INDEX_MARKER taugt hier
+    # NICHT zur Unterscheidung -- der Sprunglink steht auch auf der Sperrseite.
+    LOCKED_MARKER = "Diese Übertragung ist privat"
+    # Marker der Standardseite (templates/index.html): das Player-Element.
+    PLAYER_MARKER = 'id="video"'
+    CUSTOM_MARKER = "CUSTOM-SEITE-MARKER"
+
+    def setUp(self):
+        super().setUp()
+        self.db_path = self.root_dir / "state.db"
+        self.patch_app(
+            STATE_DB=str(self.db_path),
+            # init_db() merkt sich prozessweit, dass die Tabellen stehen. Fuer
+            # die frische Test-Datenbank muss dieses Flag zurueckgesetzt sein.
+            db_ready=False,
+            ACCESS_TOKENS=(),
+            access_setting_last_known=False,
+            # Auch der Kurzzeit-Cache der Einstellung startet leer -- sonst
+            # haenge das Ergebnis eines Tests am Ablauf des vorherigen.
+            access_setting_cache=(0.0, False),
+            access_setting_cache_db="",
+        )
+
+    # -- Hilfen -------------------------------------------------------------
+
+    def custom_page_html(self):
+        """Minimale Custom-Startseite mit allen Pflicht-Platzhaltern."""
+        return (
+            "<body {{STREAM_BODY_ATTRS}}>%s{{STREAM_PLAYER}}{{STREAM_SCRIPTS}}</body>"
+            % self.CUSTOM_MARKER
+        )
+
+    def enable_access_control(self):
+        """Schaltet den Schutz ueber die Einstellung in der Datenbank ein."""
+        streaming_app.write_app_setting(streaming_app.ACCESS_SETTING_KEY, "1")
+
+    def insert_token(
+        self,
+        token,
+        token_id=None,
+        label="",
+        expires_at=0.0,
+        revoked=0,
+    ):
+        """Legt einen Token direkt in der Datenbank an und liefert seine Id."""
+        streaming_app.init_db()
+        token_id = token_id or ("id-%s" % token)
+        with streaming_app.connect_db() as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO access_tokens(
+                        id, token, label, created_at, expires_at,
+                        last_used_at, use_count, revoked
+                    ) VALUES(?, ?, ?, ?, ?, 0, 0, ?)
+                    """,
+                    (token_id, token, label, time.time(), float(expires_at), int(revoked)),
+                )
+        return token_id
+
+    def read_token_row(self, token_id):
+        with streaming_app.connect_db() as conn:
+            return conn.execute(
+                "SELECT * FROM access_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+
+    def cookie_header(self, response, name):
+        """Der Set-Cookie-Header zu <name> oder '' -- Werkzeug liefert pro
+        Cookie einen eigenen Header."""
+        for header in response.headers.getlist("Set-Cookie"):
+            if header.startswith("%s=" % name):
+                return header
+        return ""
+
+    def assert_default_page(self, response):
+        """Die Standardseite mit Player, HLS-URL und Zuschauer-Cookie."""
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn(self.PLAYER_MARKER, body)
+        self.assertIn("/hls/%s.m3u8" % streaming_app.STREAM_NAME, body)
+        self.assertNotIn(self.LOCKED_MARKER, body)
+        self.assertTrue(self.cookie_header(response, streaming_app.HLS_VIEWER_COOKIE))
+
+    def assert_locked_page(self, response, message=""):
+        """Die Sperrseite: HTTP 403, kein Zuschauer-Cookie, keine Stream-Daten.
+        Ohne stream_viewer gibt nginx die HLS-Segmente nicht heraus -- das ist
+        der eigentliche Schutz."""
+        self.assertEqual(response.status_code, 403)
+        body = response.get_data(as_text=True)
+        self.assertIn(self.LOCKED_MARKER, body)
+        self.assertNotIn("/hls/", body)
+        self.assertNotIn("app.js", body)
+        self.assertNotIn(self.CUSTOM_MARKER, body)
+        self.assertEqual(self.cookie_header(response, streaming_app.HLS_VIEWER_COOKIE), "")
+        if message:
+            self.assertIn(message, body)
+
+
+class AccessControlBackwardCompatibilityTests(AccessControlTestBase):
+    """Oberste Anforderung: ohne jede Konfiguration aendert sich nichts.
+
+    Kein ACCESS_TOKENS, kein Eintrag in app_settings -- die drei Instanzen
+    (Speyer, Schwegenheim, Hochzeit) laufen nach dem Pull mit unveraenderter
+    .env exakt weiter wie bisher."""
+
+    def test_access_control_is_off_out_of_the_box(self):
+        self.assertFalse(streaming_app.access_control_enabled())
+
+    def test_index_serves_the_default_page_unchanged(self):
+        response = self.client.get("/")
+
+        self.assert_default_page(response)
+        self.assertIn(self.INDEX_MARKER, response.get_data(as_text=True))
+
+    def test_index_still_sets_the_viewer_cookie(self):
+        header = self.cookie_header(self.client.get("/"), streaming_app.HLS_VIEWER_COOKIE)
+
+        self.assertTrue(header)
+        self.assertNotIn(
+            "%s=" % streaming_app.ACCESS_COOKIE_NAME,
+            "".join(self.client.get("/").headers.getlist("Set-Cookie")),
+        )
+
+    def test_custom_start_page_is_served_unchanged(self):
+        self.activate_custom_page(self.custom_page_html())
+
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn(self.CUSTOM_MARKER, body)
+        self.assertIn("/hls/%s.m3u8" % streaming_app.STREAM_NAME, body)
+        self.assertTrue(self.cookie_header(response, streaming_app.HLS_VIEWER_COOKIE))
+
+    def test_start_page_creates_no_database(self):
+        # Ohne Konfiguration darf '/' die Datenbank nicht einmal anlegen --
+        # sonst wuerde ein Pull auf einer Instanz ohne Schreibrecht scheitern.
+        self.client.get("/")
+
+        self.assertFalse(self.db_path.exists())
+
+    def test_access_parameter_is_ignored_while_protection_is_off(self):
+        response = self.client.get("/?access=irgendein-code")
+
+        self.assert_default_page(response)
+
+    def test_access_page_redirects_to_index_while_protection_is_off(self):
+        response = self.client.get("/access")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+
+    def test_invitation_link_redirects_while_protection_is_off(self):
+        # Ein alter Einladungslink aus einem Chat darf auf einer wieder
+        # oeffentlichen Seite keine Sperrseite zeigen, sondern muss wie
+        # GET /access einfach auf die Startseite fuehren.
+        response = self.client.get("/access/irgendein-code")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+        # Ohne Schutz gibt es auch nichts freizuschalten: kein Zugangs-Cookie.
+        self.assertEqual(self.cookie_header(response, streaming_app.ACCESS_COOKIE_NAME), "")
+        # Und die Datenbank wird dafuer nicht angelegt.
+        self.assertFalse(self.db_path.exists())
+
+    def test_form_submission_redirects_while_protection_is_off(self):
+        response = self.client.post("/access", data={"token": "irgendein-code"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+        self.assertEqual(self.cookie_header(response, streaming_app.ACCESS_COOKIE_NAME), "")
+        self.assertFalse(self.db_path.exists())
+
+    def test_empty_setting_row_keeps_the_protection_off(self):
+        streaming_app.write_app_setting(streaming_app.ACCESS_SETTING_KEY, "0")
+
+        self.assertFalse(streaming_app.access_control_enabled())
+        self.assert_default_page(self.client.get("/"))
+
+
+class AccessDatabaseSchemaTests(AccessControlTestBase):
+    """init_db() legt die neuen Tabellen auch auf einer bestehenden alten
+    Datenbank an -- ohne DROP, ohne ALTER an bestehenden Spalten."""
+
+    def build_legacy_database(self):
+        """Eine Datenbank im Stand VOR diesem Feature: viewer_stats und
+        satellites samt Daten, aber ohne access_tokens und app_settings."""
+        conn = sqlite3.connect(self.db_path)
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE viewer_stats (ts INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
+        conn.execute(
+            """
+            CREATE TABLE satellites (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL,
+                cpu_percent REAL NOT NULL DEFAULT 0,
+                bandwidth_mbps REAL NOT NULL DEFAULT 0,
+                viewer_count INTEGER NOT NULL DEFAULT 0,
+                capacity_max_viewers INTEGER NOT NULL DEFAULT 100,
+                last_heartbeat REAL NOT NULL,
+                registered_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT INTO viewer_stats(ts, count) VALUES(?, ?)", (1000, 7))
+        conn.execute(
+            "INSERT INTO satellites(id, name, url, last_heartbeat, registered_at) "
+            "VALUES(?, ?, ?, ?, ?)",
+            ("sat-1", "node1", "https://node1.example.com/hls", 123.0, 100.0),
+        )
+        conn.commit()
+        return conn
+
+    def table_names(self):
+        with streaming_app.connect_db() as conn:
+            return {
+                str(row["name"])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+
+    def column_names(self, table):
+        with streaming_app.connect_db() as conn:
+            return [
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()
+            ]
+
+    def test_init_db_upgrades_an_existing_database(self):
+        legacy = self.build_legacy_database()
+
+        streaming_app.init_db()
+
+        tables = self.table_names()
+        self.assertIn("access_tokens", tables)
+        self.assertIn("app_settings", tables)
+        # Bestandsdaten bleiben unangetastet.
+        self.assertEqual(
+            legacy.execute("SELECT count FROM viewer_stats WHERE ts = 1000").fetchone()[0],
+            7,
+        )
+        self.assertEqual(
+            legacy.execute("SELECT name FROM satellites WHERE id = 'sat-1'").fetchone()[0],
+            "node1",
+        )
+        # Die bestehende Nachruest-Spalte wird weiterhin ergaenzt.
+        self.assertIn("observed_ip", self.column_names("satellites"))
+
+    def test_init_db_is_idempotent(self):
+        self.build_legacy_database()
+
+        streaming_app.init_db()
+        self.insert_token("geheim-1")
+        # Das Flag zuruecksetzen erzwingt einen echten zweiten Durchlauf --
+        # sonst waere der zweite Aufruf nur ein no-op.
+        streaming_app.db_ready = False
+        streaming_app.init_db()
+
+        self.assertIn("access_tokens", self.table_names())
+        with streaming_app.connect_db() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM access_tokens").fetchone()[0],
+                1,
+            )
+
+    def test_new_tables_have_the_specified_columns(self):
+        streaming_app.init_db()
+
+        self.assertEqual(
+            self.column_names("access_tokens"),
+            [
+                "id",
+                "token",
+                "label",
+                "created_at",
+                "expires_at",
+                "last_used_at",
+                "use_count",
+                "revoked",
+            ],
+        )
+        self.assertEqual(self.column_names("app_settings"), ["key", "value"])
+
+    def test_token_defaults_mean_unlimited_and_unused(self):
+        streaming_app.init_db()
+        with streaming_app.connect_db() as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO access_tokens(id, token, created_at) VALUES(?, ?, ?)",
+                    ("id-1", "geheim-1", 1000.0),
+                )
+
+        row = self.read_token_row("id-1")
+
+        self.assertEqual(row["label"], "")
+        self.assertEqual(row["expires_at"], 0)
+        self.assertEqual(row["last_used_at"], 0)
+        self.assertEqual(row["use_count"], 0)
+        self.assertEqual(row["revoked"], 0)
+
+    def test_settings_are_stored_as_an_upsert(self):
+        streaming_app.write_app_setting("access_control_enabled", "1")
+        streaming_app.write_app_setting("access_control_enabled", "0")
+
+        self.assertEqual(streaming_app.read_app_setting("access_control_enabled"), "0")
+        self.assertEqual(streaming_app.read_app_setting("gibt-es-nicht", "vorgabe"), "vorgabe")
+
+
+class AccessSettingFallbackTests(AccessControlTestBase):
+    """Eine Stoerung der Datenbank darf den Schutz nicht lautlos abschalten.
+
+    Fehlt die state.db im Betrieb (Wartung, falsch gemountetes Volume, ein
+    Healthcheck legt sie leer neu an) oder laesst sie sich nicht lesen, gilt der
+    zuletzt erfolgreich gelesene Stand. Sonst lieferte '/' wieder 200 samt
+    Zuschauer-Cookie -- und damit gaebe nginx auch /hls/ heraus."""
+
+    def setUp(self):
+        super().setUp()
+        # Lange Cache-Zeit: diese Tests pruefen die Rueckfallebene, nicht das
+        # Ablaufen des Kurzzeit-Caches.
+        self.patch_app(STATE_CACHE_SECONDS=3600)
+
+    def test_missing_database_keeps_a_protected_instance_locked(self):
+        self.enable_access_control()
+        # Erst einmal regulaer lesen -- danach kennt der Prozess den Stand.
+        self.assert_locked_page(self.client.get("/"))
+
+        self.db_path.unlink()
+        streaming_app.invalidate_access_setting_cache()
+
+        self.assertTrue(streaming_app.access_control_enabled())
+        self.assert_locked_page(streaming_app.app.test_client().get("/"))
+        # Die fehlende Datei darf dabei nicht neu angelegt werden.
+        self.assertFalse(self.db_path.exists())
+
+    def test_missing_database_also_locks_out_an_unlocked_visitor(self):
+        self.enable_access_control()
+        self.insert_token("geheimer-code")
+        self.client.get("/access/geheimer-code")
+        self.assert_default_page(self.client.get("/"))
+
+        self.db_path.unlink()
+        streaming_app.invalidate_access_setting_cache()
+
+        # Ohne Datenbank laesst sich das Cookie nicht mehr gegen den Token
+        # pruefen -- im Zweifel bleibt die Seite zu.
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_unreadable_setting_keeps_a_protected_instance_locked(self):
+        self.enable_access_control()
+        self.assert_locked_page(self.client.get("/"))
+        streaming_app.invalidate_access_setting_cache()
+
+        with patch.object(
+            streaming_app,
+            "read_app_setting",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            self.assertTrue(streaming_app.access_control_enabled())
+            self.assert_locked_page(streaming_app.app.test_client().get("/"))
+
+    def test_the_fallback_is_not_cached(self):
+        # Ist die Datei wieder da, gilt sofort wieder der echte Stand -- der
+        # Rueckfallwert darf nicht fuer STATE_CACHE_SECONDS haengen bleiben.
+        self.enable_access_control()
+        self.assertTrue(streaming_app.access_control_enabled())
+        self.db_path.unlink()
+        streaming_app.invalidate_access_setting_cache()
+        self.assertTrue(streaming_app.access_control_enabled())
+
+        # Datenbank kommt zurueck, diesmal mit ausgeschaltetem Schutz. Bewusst
+        # direkt geschrieben: write_app_setting() wuerde den Cache verwerfen und
+        # damit die eigentliche Frage dieses Tests umgehen.
+        streaming_app.db_ready = False
+        streaming_app.init_db()
+        with streaming_app.connect_db() as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO app_settings(key, value) VALUES(?, '0')",
+                    (streaming_app.ACCESS_SETTING_KEY,),
+                )
+
+        self.assertFalse(streaming_app.access_control_enabled())
+        self.assert_default_page(streaming_app.app.test_client().get("/"))
+
+    def test_an_instance_that_never_saw_the_protection_stays_open(self):
+        # Gegenprobe zur Rueckfallebene und die eigentliche Anforderung: wer den
+        # Schutz nie eingeschaltet hat, wird von einem Datenbank-Schluckauf
+        # nicht ausgesperrt.
+        self.assert_default_page(self.client.get("/"))
+        self.assertFalse(self.db_path.exists())
+        streaming_app.invalidate_access_setting_cache()
+
+        self.assertFalse(streaming_app.access_control_enabled())
+        self.assert_default_page(streaming_app.app.test_client().get("/"))
+
+    def test_a_regularly_switched_off_protection_stays_off(self):
+        # Ausschalten schreibt eine '0'; der zuletzt bekannte Stand ist damit
+        # "aus" und bleibt es auch ohne Datenbank.
+        self.enable_access_control()
+        self.assertTrue(streaming_app.access_control_enabled())
+        streaming_app.write_app_setting(streaming_app.ACCESS_SETTING_KEY, "0")
+        self.assertFalse(streaming_app.access_control_enabled())
+
+        self.db_path.unlink()
+        streaming_app.invalidate_access_setting_cache()
+
+        self.assertFalse(streaming_app.access_control_enabled())
+        self.assert_default_page(streaming_app.app.test_client().get("/"))
+
+    def test_an_unreadable_database_does_not_lock_out_an_open_instance(self):
+        self.assert_default_page(self.client.get("/"))
+        streaming_app.write_app_setting(streaming_app.ACCESS_SETTING_KEY, "0")
+        streaming_app.invalidate_access_setting_cache()
+
+        with patch.object(
+            streaming_app,
+            "read_app_setting",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            self.assertFalse(streaming_app.access_control_enabled())
+            self.assert_default_page(streaming_app.app.test_client().get("/"))
+
+
+class AccessSettingCacheTests(AccessControlTestBase):
+    """Der Kurzzeit-Cache der Einstellung haelt '/' vom Datenbankzugriff frei,
+    ohne das Umschalten im eigenen Prozess zu verzoegern."""
+
+    def setUp(self):
+        super().setUp()
+        # Lange Cache-Zeit: der Cache soll hier greifen, nicht nebenbei
+        # ablaufen.
+        self.patch_app(STATE_CACHE_SECONDS=3600)
+        # Eine Datenbank mit ausgeschaltetem Schutz -- nur dann wird der Wert
+        # ueberhaupt zwischengespeichert und der Cache damit pruefbar.
+        streaming_app.write_app_setting(streaming_app.ACCESS_SETTING_KEY, "0")
+
+    def test_second_request_reads_the_setting_from_the_cache(self):
+        with patch.object(
+            streaming_app,
+            "read_app_setting",
+            wraps=streaming_app.read_app_setting,
+        ) as read_setting:
+            self.assertEqual(self.client.get("/").status_code, 200)
+            self.assertEqual(read_setting.call_count, 1)
+
+            self.assertEqual(self.client.get("/").status_code, 200)
+
+            # Bei Sendungsbeginn treffen alle Zuschauer gleichzeitig ein: der
+            # zweite Aufruf darf die Einstellung nicht erneut lesen.
+            self.assertEqual(read_setting.call_count, 1)
+
+    def test_second_request_opens_no_further_database_connection(self):
+        with patch.object(
+            streaming_app.sqlite3, "connect", wraps=sqlite3.connect
+        ) as connect:
+            self.assertEqual(self.client.get("/").status_code, 200)
+            after_first = connect.call_count
+            self.assertEqual(self.client.get("/").status_code, 200)
+
+            self.assertEqual(connect.call_count, after_first)
+
+    def test_switching_on_takes_effect_immediately_in_the_same_process(self):
+        self.login_admin()
+        visitor = streaming_app.app.test_client()
+        # Fuellt den Cache mit "aus".
+        self.assert_default_page(visitor.get("/"))
+
+        self.client.post("/api/access/enabled", json={"enabled": True})
+
+        # Der umschaltende Prozess ist sofort aktuell -- nicht erst nach Ablauf
+        # von STATE_CACHE_SECONDS.
+        self.assert_locked_page(visitor.get("/"))
+
+    def test_switching_off_takes_effect_immediately_in_the_same_process(self):
+        self.login_admin()
+        self.enable_access_control()
+        visitor = streaming_app.app.test_client()
+        # Fuellt den Cache mit "an".
+        self.assert_locked_page(visitor.get("/"))
+
+        self.client.post("/api/access/enabled", json={"enabled": False})
+
+        self.assert_default_page(visitor.get("/"))
+
+    def test_the_admin_status_reflects_a_fresh_switch(self):
+        self.login_admin()
+        # Fuellt den Cache mit "aus".
+        self.assertFalse(self.client.get("/api/access").get_json()["enabled"])
+
+        self.client.post("/api/access/enabled", json={"enabled": True})
+
+        self.assertTrue(self.client.get("/api/access").get_json()["enabled"])
+
+
+class AccessLockedPageTests(AccessControlTestBase):
+    """Bei aktivem Schutz ist '/' ohne gueltiges Cookie gesperrt."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_access_control()
+
+    def test_index_is_locked_without_a_cookie(self):
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_locked_page_hides_the_custom_start_page(self):
+        # Der Schutz muss VOR dem Rendern der Custom-Seite greifen.
+        self.activate_custom_page(self.custom_page_html())
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_locked_page_is_never_cached(self):
+        response = self.client.get("/")
+
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+
+    def test_access_page_shows_the_form(self):
+        response = self.client.get("/access")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('name="token"', response.get_data(as_text=True))
+
+
+class AccessRedemptionTests(AccessControlTestBase):
+    """Freischaltung ueber den geheimen Link."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_access_control()
+        self.token = "geheimer-zugangscode"
+        self.token_id = self.insert_token(self.token, label="Hochzeit")
+
+    def test_valid_token_redirects_to_index_and_sets_the_cookie(self):
+        response = self.client.get("/access/%s" % self.token)
+
+        self.assertEqual(response.status_code, 302)
+        # Der Token darf nicht in der Adresszeile stehen bleiben -- sonst
+        # leakt er ueber Referer, Screenshots und Verlauf.
+        self.assertEqual(response.headers["Location"], "/")
+        self.assertNotIn(self.token, response.headers["Location"])
+        cookie = self.cookie_header(response, streaming_app.ACCESS_COOKIE_NAME)
+        self.assertTrue(cookie)
+        # Auch im Cookie steht nur die Kennung, nie der Token selbst.
+        self.assertNotIn(self.token, cookie)
+
+    def test_index_is_open_after_redemption(self):
+        self.client.get("/access/%s" % self.token)
+
+        self.assert_default_page(self.client.get("/"))
+
+    def test_query_parameter_redeems_and_redirects(self):
+        response = self.client.get("/?access=%s" % self.token)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+        self.assert_default_page(self.client.get("/"))
+
+    def test_form_submission_redeems_the_token(self):
+        response = self.client.post("/access", data={"token": self.token})
+
+        self.assertEqual(response.status_code, 302)
+        self.assert_default_page(self.client.get("/"))
+
+    def test_access_page_redirects_once_unlocked(self):
+        self.client.get("/access/%s" % self.token)
+
+        response = self.client.get("/access")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+
+    def test_cookie_attributes_protect_the_session(self):
+        self.patch_app(APP_DEBUG=False)
+
+        cookie = self.cookie_header(
+            self.client.get("/access/%s" % self.token),
+            streaming_app.ACCESS_COOKIE_NAME,
+        )
+
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Secure", cookie)
+
+    def test_cookie_is_not_secure_in_debug_mode(self):
+        # Ohne diese Ausnahme waere die lokale Entwicklung ueber http gesperrt.
+        self.patch_app(APP_DEBUG=True)
+
+        cookie = self.cookie_header(
+            self.client.get("/access/%s" % self.token),
+            streaming_app.ACCESS_COOKIE_NAME,
+        )
+
+        self.assertNotIn("Secure", cookie)
+
+    def test_usage_counter_and_timestamp_are_updated(self):
+        before = time.time()
+
+        self.client.get("/access/%s" % self.token)
+        self.client.get("/access/%s" % self.token)
+
+        row = self.read_token_row(self.token_id)
+        self.assertEqual(row["use_count"], 2)
+        self.assertGreaterEqual(row["last_used_at"], before)
+
+    def test_failed_redemption_does_not_count(self):
+        self.client.get("/access/falscher-code")
+
+        self.assertEqual(self.read_token_row(self.token_id)["use_count"], 0)
+
+
+class AccessAlreadyAllowedTests(AccessControlTestBase):
+    """Ein falsches '?access=' darf niemanden aussperren, der ohnehin
+    hineindarf.
+
+    Der Parameter steht im Verlauf und in alten Links: mitten in der
+    Uebertragung darf er einen freigeschalteten Gast oder den angemeldeten
+    Admin nicht auf die Sperrseite werfen."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_access_control()
+        self.insert_token("geheimer-code")
+
+    def test_wrong_parameter_keeps_an_unlocked_visitor_inside(self):
+        self.client.get("/access/geheimer-code")
+
+        self.assert_default_page(self.client.get("/?access=falscher-code"))
+
+    def test_wrong_parameter_keeps_the_access_cookie(self):
+        self.client.get("/access/geheimer-code")
+        before = self.client.get_cookie(streaming_app.ACCESS_COOKIE_NAME)
+
+        response = self.client.get("/?access=falscher-code")
+
+        self.assertEqual(response.status_code, 200)
+        after = self.client.get_cookie(streaming_app.ACCESS_COOKIE_NAME)
+        self.assertIsNotNone(after)
+        self.assertEqual(after.value, before.value)
+
+    def test_wrong_parameter_does_not_lock_out_the_admin(self):
+        self.login_admin()
+
+        self.assert_default_page(self.client.get("/?access=falscher-code"))
+
+    def test_wrong_parameter_still_locks_out_a_stranger(self):
+        # Gegenprobe: ohne Cookie und ohne Admin-Sitzung bleibt es bei der
+        # Sperrseite.
+        self.assert_locked_page(
+            self.client.get("/?access=falscher-code"),
+            "Der Zugangscode ist ungültig.",
+        )
+
+    def test_valid_parameter_serves_the_page_for_an_unlocked_visitor(self):
+        # Wer schon drin ist, bekommt die Seite direkt -- kein zweiter Umweg
+        # ueber die Freischaltung.
+        self.client.get("/access/geheimer-code")
+
+        response = self.client.get("/?access=geheimer-code")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.PLAYER_MARKER, response.get_data(as_text=True))
+
+
+class AccessInvalidTokenTests(AccessControlTestBase):
+    """Ungueltige, widerrufene und abgelaufene Token gewaehren keinen Zugang."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_access_control()
+
+    def test_unknown_token_is_rejected(self):
+        self.insert_token("richtiger-code")
+
+        self.assert_locked_page(
+            self.client.get("/access/falscher-code"),
+            "Der Zugangscode ist ungültig.",
+        )
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_empty_token_is_rejected(self):
+        self.assert_locked_page(
+            self.client.post("/access", data={"token": "   "}),
+            "Der Zugangscode ist ungültig.",
+        )
+
+    def test_revoked_token_is_rejected(self):
+        self.insert_token("widerrufener-code", revoked=1)
+
+        self.assert_locked_page(
+            self.client.get("/access/widerrufener-code"),
+            "Dieser Zugangslink wurde widerrufen.",
+        )
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_expired_token_is_rejected(self):
+        self.insert_token("alter-code", expires_at=time.time() - 60)
+
+        self.assert_locked_page(
+            self.client.get("/access/alter-code"),
+            "Dieser Zugangslink ist abgelaufen.",
+        )
+
+    def test_future_expiry_still_works(self):
+        self.insert_token("gueltiger-code", expires_at=time.time() + 3600)
+
+        self.client.get("/access/gueltiger-code")
+
+        self.assert_default_page(self.client.get("/"))
+
+    def test_prefix_of_a_valid_token_is_rejected(self):
+        self.insert_token("geheimer-zugangscode")
+
+        self.assert_locked_page(self.client.get("/access/geheimer"))
+
+    def test_revocation_invalidates_an_issued_cookie(self):
+        token_id = self.insert_token("geheimer-code")
+        self.client.get("/access/geheimer-code")
+        self.assert_default_page(self.client.get("/"))
+
+        with streaming_app.connect_db() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE access_tokens SET revoked = 1 WHERE id = ?",
+                    (token_id,),
+                )
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_expiry_invalidates_an_issued_cookie(self):
+        token_id = self.insert_token("geheimer-code", expires_at=time.time() + 3600)
+        self.client.get("/access/geheimer-code")
+        self.assert_default_page(self.client.get("/"))
+
+        with streaming_app.connect_db() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE access_tokens SET expires_at = ? WHERE id = ?",
+                    (time.time() - 1, token_id),
+                )
+
+        self.assert_locked_page(self.client.get("/"))
+
+
+class AccessCookieSignatureTests(AccessControlTestBase):
+    """Das Zugangs-Cookie ist signiert und nicht faelschbar."""
+
+    FOREIGN_SECRET = "ein-voellig-anderer-geheimer-schluessel"
+
+    def setUp(self):
+        super().setUp()
+        self.enable_access_control()
+        self.token_id = self.insert_token("geheimer-code")
+
+    def signed_cookie(self, secret, salt, payload):
+        return URLSafeTimedSerializer(secret, salt=salt).dumps(payload)
+
+    def set_access_cookie(self, value):
+        self.client.set_cookie(streaming_app.ACCESS_COOKIE_NAME, value)
+
+    def test_tampered_cookie_is_rejected(self):
+        self.client.get("/access/geheimer-code")
+        stored = self.client.get_cookie(streaming_app.ACCESS_COOKIE_NAME)
+        self.assertIsNotNone(stored)
+
+        # Bewusst am ANFANG manipulieren, also im Nutzdatenteil. Die letzten
+        # Zeichen der Signatur tragen Fuellbits, die beim Base64-Dekodieren
+        # wegfallen -- ein Tausch genau dort bleibt in etwa acht Prozent der
+        # Faelle gueltig und machte diesen Test unzuverlaessig.
+        self.set_access_cookie(
+            ("A" if stored.value[0] != "A" else "B") + stored.value[1:]
+        )
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_cookie_from_a_foreign_secret_key_is_rejected(self):
+        self.set_access_cookie(
+            self.signed_cookie(
+                self.FOREIGN_SECRET,
+                streaming_app.ACCESS_COOKIE_SALT,
+                {"tid": self.token_id, "src": streaming_app.ACCESS_DB_SOURCE},
+            )
+        )
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_cookie_with_a_foreign_salt_is_rejected(self):
+        # Eigener Salt: eine gueltige Flask-Session-Signatur oeffnet die Seite
+        # nicht.
+        self.set_access_cookie(
+            self.signed_cookie(
+                streaming_app.app.config["SECRET_KEY"],
+                "irgendein-anderer-salt",
+                {"tid": self.token_id, "src": streaming_app.ACCESS_DB_SOURCE},
+            )
+        )
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_correctly_signed_cookie_for_an_unknown_token_is_rejected(self):
+        self.set_access_cookie(
+            self.signed_cookie(
+                streaming_app.app.config["SECRET_KEY"],
+                streaming_app.ACCESS_COOKIE_SALT,
+                {"tid": "gibt-es-nicht", "src": streaming_app.ACCESS_DB_SOURCE},
+            )
+        )
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_plain_token_as_a_cookie_value_is_rejected(self):
+        self.set_access_cookie("geheimer-code")
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_cookie_older_than_the_maximum_age_is_rejected(self):
+        # Ein korrekt signiertes, aber zu altes Cookie: der Zeitstempel liegt
+        # jenseits von ACCESS_COOKIE_MAX_AGE (30 Tage).
+        age = streaming_app.ACCESS_COOKIE_MAX_AGE + 60
+
+        class AgedSigner(TimestampSigner):
+            def get_timestamp(self):
+                return int(super().get_timestamp()) - age
+
+        serializer = URLSafeTimedSerializer(
+            streaming_app.app.config["SECRET_KEY"],
+            salt=streaming_app.ACCESS_COOKIE_SALT,
+            signer=AgedSigner,
+        )
+        self.set_access_cookie(
+            serializer.dumps({"tid": self.token_id, "src": streaming_app.ACCESS_DB_SOURCE})
+        )
+
+        self.assert_locked_page(self.client.get("/"))
+
+
+class AccessEnvironmentTokenTests(AccessControlTestBase):
+    """ACCESS_TOKENS aus der .env schaltet den Schutz ein und gilt zusaetzlich."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch_app(ACCESS_TOKENS=("env-code-eins", "env-code-zwei"))
+
+    def test_environment_tokens_enable_the_protection(self):
+        self.assertTrue(streaming_app.access_control_enabled())
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_every_environment_token_works(self):
+        for token in ("env-code-eins", "env-code-zwei"):
+            with self.subTest(token=token):
+                client = streaming_app.app.test_client()
+
+                response = client.get("/access/%s" % token)
+
+                self.assertEqual(response.status_code, 302)
+                self.assert_default_page(client.get("/"))
+
+    def test_environment_tokens_need_no_database(self):
+        # Auf einer Instanz ohne state.db muss der .env-Weg trotzdem tragen.
+        self.client.get("/access/env-code-eins")
+
+        self.assert_default_page(self.client.get("/"))
+        self.assertFalse(self.db_path.exists())
+
+    def test_unknown_token_stays_locked(self):
+        self.assert_locked_page(self.client.get("/access/env-code-drei"))
+
+    def test_cookie_expires_when_the_environment_token_rotates(self):
+        self.client.get("/access/env-code-eins")
+        self.assert_default_page(self.client.get("/"))
+
+        # Rotation der .env: die alten Token gelten nicht mehr.
+        self.patch_app(ACCESS_TOKENS=("env-code-neu",))
+
+        self.assert_locked_page(self.client.get("/"))
+
+    def test_database_tokens_work_alongside_environment_tokens(self):
+        self.insert_token("db-code")
+
+        self.client.get("/access/db-code")
+
+        self.assert_default_page(self.client.get("/"))
+
+    def test_environment_tokens_cannot_be_revoked_over_the_api(self):
+        self.login_admin()
+
+        payload = self.client.get("/api/access").get_json()
+
+        self.assertTrue(payload["env_tokens_active"])
+        # Konfiguration als Code: die .env-Token tauchen in der Liste nicht auf.
+        self.assertEqual(payload["tokens"], [])
+
+
+class AccessUnprotectedRoutesTests(AccessControlTestBase):
+    """Was bei aktivem Schutz erreichbar bleiben muss."""
+
+    def setUp(self):
+        super().setUp()
+        # Keine Hintergrund-Threads in Tests: /status wuerde sonst den
+        # Statistik- und Aufraeum-Thread starten.
+        self.patch_app(state_task_started=True, maintenance_task_started=True)
+        self.enable_access_control()
+
+    def test_status_stays_public(self):
+        response = self.client.get("/status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("live", response.get_json())
+
+    def test_audio_status_stays_public(self):
+        response = self.client.get("/audio-status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("live", response.get_json())
+
+    def test_satellite_assignment_stays_public(self):
+        # Daran haengen die Satelliten und der Player -- eigene Logik, keine
+        # Sperrseite.
+        response = self.client.get("/api/satellite/assign")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(self.LOCKED_MARKER, response.get_data(as_text=True))
+
+    def test_admin_login_stays_reachable(self):
+        self.patch_app(ADMIN_TOKEN="test-admin-token")
+
+        response = self.client.get("/admin")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.ADMIN_LOGIN_MARKER, response.get_data(as_text=True))
+
+    def test_admin_page_stays_reachable(self):
+        self.login_admin()
+
+        response = self.client.get("/admin")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.ADMIN_MARKER, response.get_data(as_text=True))
+
+    def test_admin_session_bypasses_the_protection(self):
+        self.login_admin()
+
+        self.assert_default_page(self.client.get("/"))
+
+    def test_admin_session_sees_the_custom_start_page(self):
+        self.login_admin()
+        self.activate_custom_page(self.custom_page_html())
+
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.CUSTOM_MARKER, response.get_data(as_text=True))
+
+    def test_logged_out_admin_is_locked_again(self):
+        self.login_admin()
+        self.assert_default_page(self.client.get("/"))
+
+        self.client.post("/admin/logout")
+
+        self.assert_locked_page(self.client.get("/"))
+
+
+class AccessAdminApiTests(AccessControlTestBase):
+    """Die Admin-API rund um die Zugangslinks."""
+
+    def test_api_rejects_anonymous_requests(self):
+        self.patch_app(ADMIN_TOKEN="test-admin-token")
+        token_id = self.insert_token("geheimer-code")
+        anonymous = streaming_app.app.test_client()
+
+        self.assertEqual(anonymous.get("/api/access").status_code, 403)
+        self.assertEqual(
+            anonymous.post("/api/access/enabled", json={"enabled": True}).status_code,
+            403,
+        )
+        self.assertEqual(
+            anonymous.post("/api/access/tokens", json={"label": "Test"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            anonymous.delete("/api/access/tokens/%s" % token_id).status_code,
+            403,
+        )
+        # Nichts davon darf etwas veraendert haben.
+        self.assertFalse(streaming_app.access_control_enabled())
+        self.assertEqual(self.read_token_row(token_id)["revoked"], 0)
+        with streaming_app.connect_db() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM access_tokens").fetchone()[0],
+                1,
+            )
+
+    def test_status_reports_the_current_state(self):
+        self.login_admin()
+        self.insert_token("geheimer-code", label="Hochzeit")
+
+        payload = self.client.get("/api/access").get_json()
+
+        self.assertFalse(payload["enabled"])
+        self.assertFalse(payload["env_tokens_active"])
+        self.assertEqual(len(payload["tokens"]), 1)
+        self.assertEqual(payload["tokens"][0]["label"], "Hochzeit")
+        self.assertEqual(payload["tokens"][0]["token"], "geheimer-code")
+        self.assertTrue(payload["tokens"][0]["active"])
+
+    def test_enabled_route_switches_the_protection(self):
+        self.login_admin()
+        visitor = streaming_app.app.test_client()
+
+        response = self.client.post("/api/access/enabled", json={"enabled": True})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["enabled"])
+        self.assert_locked_page(visitor.get("/"))
+
+        response = self.client.post("/api/access/enabled", json={"enabled": False})
+
+        self.assertFalse(response.get_json()["enabled"])
+        self.assert_default_page(visitor.get("/"))
+
+    def test_enabled_route_rejects_invalid_payloads(self):
+        self.login_admin()
+
+        for payload in [{}, {"enabled": None}, {"anderes": True}]:
+            with self.subTest(payload=payload):
+                response = self.client.post("/api/access/enabled", json=payload)
+                self.assertEqual(response.status_code, 400)
+
+    def test_created_token_carries_the_invitation_url(self):
+        self.login_admin()
+
+        response = self.client.post(
+            "/api/access/tokens",
+            json={"label": "Hochzeit", "expires_at": None},
+            headers={
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "hochzeit.fecg-speyer.de",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        created = response.get_json()["created"]
+        self.assertEqual(created["label"], "Hochzeit")
+        self.assertEqual(created["expires_at"], 0)
+        self.assertTrue(created["active"])
+        self.assertEqual(
+            created["url"],
+            "https://hochzeit.fecg-speyer.de/access/%s" % created["token"],
+        )
+
+    def test_created_token_opens_the_page(self):
+        self.login_admin()
+        self.client.post("/api/access/enabled", json={"enabled": True})
+
+        created = self.client.post("/api/access/tokens", json={"label": ""}).get_json()["created"]
+        visitor = streaming_app.app.test_client()
+        self.assert_locked_page(visitor.get("/"))
+
+        visitor.get("/access/%s" % created["token"])
+
+        self.assert_default_page(visitor.get("/"))
+
+    def test_created_token_honours_an_expiry(self):
+        self.login_admin()
+        expires_at = time.time() - 1
+
+        created = self.client.post(
+            "/api/access/tokens",
+            json={"label": "abgelaufen", "expires_at": expires_at},
+        ).get_json()["created"]
+
+        self.assertAlmostEqual(created["expires_at"], expires_at, places=3)
+        self.assertTrue(created["expired"])
+        self.assertFalse(created["active"])
+
+    def test_create_route_rejects_an_invalid_expiry(self):
+        self.login_admin()
+
+        response = self.client.post(
+            "/api/access/tokens",
+            json={"label": "", "expires_at": "uebermorgen"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_delete_route_revokes_the_token(self):
+        self.login_admin()
+        self.client.post("/api/access/enabled", json={"enabled": True})
+        created = self.client.post("/api/access/tokens", json={"label": ""}).get_json()["created"]
+
+        response = self.client.delete("/api/access/tokens/%s" % created["id"])
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["revoked"], created["id"])
+        self.assertTrue(payload["tokens"][0]["revoked"])
+        self.assertFalse(payload["tokens"][0]["active"])
+        visitor = streaming_app.app.test_client()
+        self.assert_locked_page(
+            visitor.get("/access/%s" % created["token"]),
+            "Dieser Zugangslink wurde widerrufen.",
+        )
+
+    def test_delete_route_reports_an_unknown_token(self):
+        self.login_admin()
+
+        response = self.client.delete("/api/access/tokens/gibt-es-nicht")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_api_responses_are_never_cached(self):
+        # Die Nutzlast enthaelt die Zugangscodes im Klartext -- die haben in
+        # keinem Cache und in keinem Proxy etwas verloren.
+        self.login_admin()
+        created = self.client.post("/api/access/tokens", json={"label": "Hochzeit"})
+        token_id = created.get_json()["created"]["id"]
+        responses = [
+            ("POST /api/access/tokens", created),
+            ("GET /api/access", self.client.get("/api/access")),
+            (
+                "POST /api/access/enabled",
+                self.client.post("/api/access/enabled", json={"enabled": False}),
+            ),
+            (
+                "DELETE /api/access/tokens",
+                self.client.delete("/api/access/tokens/%s" % token_id),
+            ),
+        ]
+
+        for route, response in responses:
+            with self.subTest(route=route):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+
+    def test_create_route_rejects_form_encoded_requests(self):
+        # Ein Formular von einer fremden Seite kann nur diese drei
+        # Content-Types setzen -- den JSON-Typ nicht. Der Rumpf ist hier
+        # trotzdem gueltiges JSON: genau so sieht der Angriff aus, der ueber die
+        # Sitzung eines angemeldeten Admins unbemerkt einen Zugangslink anlegen
+        # wuerde. Entscheidend ist der Content-Type, nicht der Inhalt.
+        self.login_admin()
+
+        for content_type in (
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=abc",
+            "text/plain",
+        ):
+            with self.subTest(content_type=content_type):
+                response = self.client.post(
+                    "/api/access/tokens",
+                    data=json.dumps({"label": "Fremd"}),
+                    content_type=content_type,
+                )
+
+                self.assertEqual(response.status_code, 400)
+
+        streaming_app.init_db()
+        with streaming_app.connect_db() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM access_tokens").fetchone()[0],
+                0,
+            )
+
+
+class AccessCustomAssetTests(AccessControlTestBase):
+    """Die Dateien der Custom-Seite duerfen den Zugangsschutz nicht umgehen.
+
+    nginx sperrt den Direktabruf unter /data/custom/. Flask liefert dieselben
+    Bytes unter /custom/style.css und /custom/script.js aus -- ohne Pruefung
+    waere das eine zweite, offene Tuer zum selben Inhalt."""
+
+    ASSET_ROUTES = (
+        ("/custom/style.css", "custom.css", "body{--marker:1}"),
+        ("/custom/script.js", "custom.js", "/* MARKER */"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        for _, filename, content in self.ASSET_ROUTES:
+            self.write_asset(filename, content)
+
+    def test_assets_stay_public_while_access_control_is_off(self):
+        # Rueckwaertskompatibilitaet: ohne Zugangsschutz aendert sich nichts.
+        for route, _, content in self.ASSET_ROUTES:
+            with self.subTest(route=route):
+                response = self.client.get(route)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(content, response.get_data(as_text=True))
+
+    def test_assets_are_locked_for_strangers(self):
+        self.enable_access_control()
+
+        for route, _, content in self.ASSET_ROUTES:
+            with self.subTest(route=route):
+                response = self.client.get(route)
+
+                self.assertEqual(response.status_code, 403)
+                self.assertNotIn(content, response.get_data(as_text=True))
+
+    def test_assets_stay_available_after_redemption(self):
+        self.enable_access_control()
+        token = "geheimer-zugangscode"
+        self.insert_token(token)
+        self.client.get("/access/%s" % token)
+
+        for route, _, content in self.ASSET_ROUTES:
+            with self.subTest(route=route):
+                response = self.client.get(route)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(content, response.get_data(as_text=True))
+
+    def test_admin_session_reaches_the_assets(self):
+        self.enable_access_control()
+        self.login_admin()
+
+        for route, _, content in self.ASSET_ROUTES:
+            with self.subTest(route=route):
+                self.assertEqual(self.client.get(route).status_code, 200)
 
 
 if __name__ == "__main__":
