@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="de"{% if site_theme and site_theme != "default" %} data-palette="{{ site_theme }}"{% endif %}>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{{ page_title }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Crimson+Text:ital@0;1&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}" />
+  <link rel="icon" href="{{ favicon_url }}" type="{{ favicon_type }}" />
+</head>
+{# Sperrseite: bewusst ohne Player, ohne Stream-Datenattribute und ohne app.js.
+   Die Seite darf nichts ueber die laufende Uebertragung verraten und keine
+   Player-Logik starten. Sie setzt auch kein Zuschauer-Cookie — genau deshalb
+   liefert nginx die HLS-Segmente hier nicht aus. #}
+<body data-debug="0">
+
+  <a href="#main" class="sr-only">Zum Hauptinhalt springen</a>
+
+  <nav class="navbar" role="navigation" aria-label="Hauptnavigation">
+    <div class="navbar-container">
+      <div class="navbar-brand">
+        <img src="{{ logo_url }}" alt="{{ logo_alt }}" class="navbar-logo" />
+        <div class="navbar-text">
+          <h1 class="site-title">{{ site_title }}</h1>
+          {% if site_subtitle %}<p class="site-subtitle">{{ site_subtitle }}</p>{% endif %}
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <main id="main" role="main" class="main-content">
+    <section class="content-section">
+      <div class="container">
+        <div class="scw-card locked-card">
+          <h2 class="section-title locked-title">Diese Übertragung ist privat</h2>
+          <p class="scw-copy">Diese Übertragung ist nicht öffentlich. Der Zugang ist nur über den
+            persönlichen Einladungslink möglich.</p>
+          <p class="scw-copy">Wenn du eine Einladung bekommen hast, öffne einfach den Link daraus.
+            Alternativ kannst du den Zugangscode hier von Hand eintragen.</p>
+
+          {% if access_error %}
+          <p class="scw-status scw-status-error" role="alert">{{ access_error }}</p>
+          {% endif %}
+
+          <form method="post" action="{{ access_form_action }}" class="scw-form">
+            <label class="scw-field">
+              <span>Zugangscode</span>
+              <input type="text" name="token" autocomplete="off" autocapitalize="none"
+                     autocorrect="off" spellcheck="false" required />
+            </label>
+            <div class="scw-actions">
+              <button type="submit" class="scw-button">Zugang freischalten</button>
+            </div>
+          </form>
+
+          <p class="scw-meta">Den Code bitte vollständig übernehmen — Groß- und Kleinschreibung
+            zählt mit.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-content">
+        <a href="{{ footer_url }}" target="_blank" rel="noopener noreferrer" class="footer-link">{{ footer_text }}</a>
+        <span class="footer-sep">•</span>
+        <span class="footer-text">{{ footer_tagline }}</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

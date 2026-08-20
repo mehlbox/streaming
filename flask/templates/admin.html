@@ -268,6 +268,74 @@
       </div>
     </section>
 
+    <section class="satellites-section" id="access-section">
+      <div class="container">
+        <h2 class="section-title">Zugang per Link</h2>
+        <div class="scw-card">
+          <p class="scw-meta">Für besondere Veranstaltungen lässt sich die öffentliche Startseite so
+            schützen, dass sie nur über einen geheimen Einladungslink erreichbar ist. Wer den Link
+            einmal geöffnet hat, bleibt 30 Tage freigeschaltet, solange der Link nicht widerrufen
+            wird oder abläuft.</p>
+
+          <div class="custom-toggle-row">
+            <label class="custom-switch">
+              <input type="checkbox" id="access-enabled">
+              <span>Zugang nur mit Link</span>
+            </label>
+          </div>
+          <p class="custom-hint">Ist der Schalter aktiv, sehen Besucher ohne gültigen Link statt der
+            Startseite nur eine Sperrseite – ohne Player und ohne Zugriff auf den Stream.
+            <code>/admin</code> bleibt in jedem Fall erreichbar, und eine angemeldete
+            Admin-Sitzung umgeht den Schutz immer. <code>/status</code> und
+            <code>/audio-status</code> bleiben absichtlich offen, weil Satelliten und Monitoring
+            daran hängen.</p>
+
+          <p id="access-warning" class="scw-status scw-status-error hidden" role="status"></p>
+          <p id="access-env-note" class="custom-hint hidden"></p>
+
+          <div class="table-wrapper">
+            <table class="data-table access-table">
+              <thead>
+                <tr>
+                  <th>Bezeichnung</th>
+                  <th>Link</th>
+                  <th>Erstellt</th>
+                  <th>Aufrufe</th>
+                  <th>Zuletzt genutzt</th>
+                  <th>Gültig bis</th>
+                  <th>Aktion</th>
+                </tr>
+              </thead>
+              <tbody id="access-body">
+                <tr><td colspan="7" class="empty-state">Links werden geladen …</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <form id="access-form" class="scw-form">
+            <fieldset class="scw-submit-group">
+              <legend class="scw-submit-legend">Neuen Link erstellen</legend>
+              <div class="schedule-form-grid">
+                <label class="schedule-field schedule-field-wide">
+                  <span>Bezeichnung</span>
+                  <input type="text" name="label" maxlength="120" placeholder="z. B. Einladung Trauung" required>
+                </label>
+                <label class="schedule-field schedule-field-wide">
+                  <span>Gültig bis (optional, leer = unbegrenzt)</span>
+                  <input type="datetime-local" name="expiresAt">
+                </label>
+              </div>
+              <div class="scw-actions">
+                <button type="submit" id="access-create" class="scw-button">Link erstellen</button>
+              </div>
+            </fieldset>
+          </form>
+
+          <p id="access-status" class="scw-status" role="status">Zugang wird geladen …</p>
+        </div>
+      </div>
+    </section>
+
     <section class="satellites-section hidden" id="satellite-section">
       <div class="container">
         <h2 class="section-title">Server-Status</h2>

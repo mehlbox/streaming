@@ -2069,3 +2069,56 @@ body::before {
   margin: 0;
   color: white;
 }
+
+/* ============================================================================
+   ZUGANG PER LINK (Sperrseite + Admin)
+   ============================================================================ */
+
+/* Sperrseite: schmale, zentrierte Karte wie bei der Admin-Anmeldung. */
+.locked-card {
+  max-width: 34rem;
+  margin: 2rem auto 0;
+}
+
+/* Die Karte ist ein Grid mit eigenem Abstand — der Titel braucht keinen zweiten. */
+.locked-card .locked-title {
+  margin-bottom: 0;
+}
+
+.access-table td {
+  vertical-align: middle;
+}
+
+.access-label {
+  font-weight: 600;
+  margin-right: 0.5rem;
+}
+
+/* Linkfeld samt Kopieren-Knopf in der Tabellenzelle etwas kompakter. Der Knopf
+   bleibt neben dem Feld; zu schmal wird die Tabelle ohnehin scrollbar. */
+.access-link-row {
+  min-width: 20rem;
+  flex-wrap: nowrap;
+}
+
+.access-link-row input {
+  flex: 1 1 12rem;
+  min-height: 34px;
+  font-size: 0.8rem;
+}
+
+/* width auch auf schmalen Schirmen: die Tabelle scrollt hier ohnehin. */
+.access-link-row .scw-button {
+  min-height: 34px;
+  padding: 0 12px;
+  width: auto;
+}
+
+/* Widerrufene und abgelaufene Links bleiben sichtbar, treten aber zurueck. */
+.access-row-inactive {
+  opacity: 0.65;
+}
+
+.access-row-inactive .access-label {
+  text-decoration: line-through;
+}
